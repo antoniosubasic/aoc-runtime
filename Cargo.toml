@@ -2,7 +2,7 @@
 name = "aoc-runtime"
 version = "0.9.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["Antonio Subašić <antonio.subasic.public@gmail.com>"]
 description = "a runtime automation tool for Advent of Code: scaffold, run and submit puzzle solutions"
 repository = "https://github.com/antoniosubasic/aoc-runtime"
