@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 From the next release onwards this file is maintained automatically by
 [release-plz](https://release-plz.dev) from the commit history.
 
+## [0.10.0](https://github.com/antoniosubasic/aoc-runtime/compare/v0.9.1...v0.10.0) - 2026-11-30
+
+### Dependencies
+
+- *(deps)* bump tokio from 1.53.2 to 1.53.3 in the cargo group
+- *(deps)* update every dependency to its latest compatible release
+- *(deps)* raise the MSRV to 1.89 for serde-saphyr 1.3.0
+- *(deps)* [**breaking**] replace the unmaintained chrono with jiff
+
+### Documentation
+
+- state the license as GPL-3.0-only in the README
+
 ## [0.9.1](https://github.com/antoniosubasic/aoc-runtime/compare/v0.9.0...v0.9.1) - 2026-10-17
 
 ### Dependencies
