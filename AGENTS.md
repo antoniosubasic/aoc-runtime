@@ -23,7 +23,7 @@ $ cargo deny check                # licence/advisory audit, see deny.toml
 ```
 
 CI sets `RUSTFLAGS: -D warnings`, so any warning is a build failure there. It also builds against
-the MSRV declared as `rust-version` in `Cargo.toml` (1.88) — avoid APIs newer than that.
+the MSRV declared as `rust-version` in `Cargo.toml` (1.89) — avoid APIs newer than that.
 
 ## Architecture
 

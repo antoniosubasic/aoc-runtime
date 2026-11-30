@@ -8,8 +8,8 @@ use crate::{
     puzzle::{Day, Year},
     resolve::latest_available_year,
 };
-use chrono::NaiveDate;
 use clap::{Parser, ValueEnum};
+use jiff::{ZonedDateTime, civil::Date};
 use std::{fmt, path::PathBuf};
 
 /// Automate the Advent of Code loop: scaffold, run and submit solutions.
@@ -104,10 +104,10 @@ impl fmt::Display for Mode {
 }
 
 fn year_parser() -> clap::builder::RangedI64ValueParser<u16> {
-    year_parser_for(chrono::Local::now().date_naive())
+    year_parser_for(ZonedDateTime::now().date())
 }
 
-fn year_parser_for(today: NaiveDate) -> clap::builder::RangedI64ValueParser<u16> {
+fn year_parser_for(today: Date) -> clap::builder::RangedI64ValueParser<u16> {
     clap::value_parser!(u16)
         .range(i64::from(Year::FIRST.get())..=i64::from(latest_available_year(today).get()))
 }

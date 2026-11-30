@@ -5,7 +5,7 @@
 //! current date. Both are passed down explicitly so the rest of the crate is
 //! deterministic under test.
 
-use chrono::{Datelike, Local, NaiveDate};
+use jiff::{ZonedDateTime, civil::Date};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -126,7 +126,7 @@ fn non_empty(value: Option<String>) -> Option<String> {
 /// The source of the current date.
 pub trait Clock {
     /// Today's date in the local time zone.
-    fn today(&self) -> NaiveDate;
+    fn today(&self) -> Date;
 }
 
 /// A clock backed by the system's local time.
@@ -134,33 +134,33 @@ pub trait Clock {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn today(&self) -> NaiveDate {
-        Local::now().date_naive()
+    fn today(&self) -> Date {
+        ZonedDateTime::now().date()
     }
 }
 
 /// A clock frozen at a fixed date, for tests and reproducible runs.
 #[derive(Debug, Clone, Copy)]
-pub struct FixedClock(pub NaiveDate);
+pub struct FixedClock(pub Date);
 
 impl FixedClock {
     /// Creates a clock frozen at the given calendar date, or `None` if that
     /// date does not exist.
     #[must_use]
-    pub fn ymd(year: i32, month: u32, day: u32) -> Option<Self> {
-        NaiveDate::from_ymd_opt(year, month, day).map(Self)
+    pub fn ymd(year: i16, month: i8, day: i8) -> Option<Self> {
+        Date::new(year, month, day).ok().map(Self)
     }
 }
 
 impl Clock for FixedClock {
-    fn today(&self) -> NaiveDate {
+    fn today(&self) -> Date {
         self.0
     }
 }
 
 /// Whether a date falls inside an Advent of Code event.
 #[must_use]
-pub fn is_december(date: NaiveDate) -> bool {
+pub fn is_december(date: Date) -> bool {
     date.month() == 12
 }
 
