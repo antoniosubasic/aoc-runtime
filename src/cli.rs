@@ -4,12 +4,13 @@
 //! clock, the filesystem or configuration happens in [`crate::resolve`].
 
 use crate::{
+    env::{Clock, SystemClock},
     language::Language,
     puzzle::{Day, Year},
     resolve::latest_available_year,
 };
 use clap::{Parser, ValueEnum};
-use jiff::{ZonedDateTime, civil::Date};
+use jiff::civil::Date;
 use std::{fmt, path::PathBuf};
 
 /// Automate the Advent of Code loop: scaffold, run and submit solutions.
@@ -104,7 +105,7 @@ impl fmt::Display for Mode {
 }
 
 fn year_parser() -> clap::builder::RangedI64ValueParser<u16> {
-    year_parser_for(ZonedDateTime::now().date())
+    year_parser_for(SystemClock.today())
 }
 
 fn year_parser_for(today: Date) -> clap::builder::RangedI64ValueParser<u16> {

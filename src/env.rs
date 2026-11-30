@@ -5,7 +5,7 @@
 //! current date. Both are passed down explicitly so the rest of the crate is
 //! deterministic under test.
 
-use jiff::{ZonedDateTime, civil::Date};
+use jiff::{Timestamp, civil::Date, tz::Offset};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -123,20 +123,29 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
 }
 
+/// Advent of Code unlocks every puzzle at midnight UTC-5, wherever the user is.
+/// The event runs only in December, so no daylight saving time ever shifts it.
+const PUZZLE_OFFSET: Offset = Offset::constant(-5);
+
 /// The source of the current date.
 pub trait Clock {
-    /// Today's date in the local time zone.
+    /// Today's date in Advent of Code's time zone (UTC-5), where each puzzle
+    /// unlocks at midnight.
     fn today(&self) -> Date;
 }
 
-/// A clock backed by the system's local time.
+/// A clock backed by the system clock.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn today(&self) -> Date {
-        ZonedDateTime::now().date()
+        puzzle_date(Timestamp::now())
     }
+}
+
+fn puzzle_date(instant: Timestamp) -> Date {
+    PUZZLE_OFFSET.to_datetime(instant).date()
 }
 
 /// A clock frozen at a fixed date, for tests and reproducible runs.
@@ -275,5 +284,19 @@ mod tests {
 
         assert!(is_december(december.today()));
         assert!(!is_december(november.today()));
+    }
+
+    #[test]
+    fn the_date_turns_over_when_puzzles_unlock() {
+        let instant = |text: &str| text.parse::<Timestamp>().expect("valid timestamp");
+
+        assert_eq!(
+            puzzle_date(instant("2026-12-01T04:59:59Z")),
+            jiff::civil::date(2026, 11, 30)
+        );
+        assert_eq!(
+            puzzle_date(instant("2026-12-01T05:00:00Z")),
+            jiff::civil::date(2026, 12, 1)
+        );
     }
 }

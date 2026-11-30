@@ -119,7 +119,7 @@ aoc [OPTIONS] [MODE]...
 | Option | Description |
 | --- | --- |
 | `-y, --year <YEAR>` | Puzzle year. Defaults to the most recent event. |
-| `-d, --day <DAY>` | Puzzle day, `1`–`25` (`1`–`12` from 2025 on). Defaults to today during December, otherwise `1`. |
+| `-d, --day <DAY>` | Puzzle day, `1`–`25` (`1`–`12` from 2025 on). Defaults to today during December, otherwise `1`. "Today" is the date in UTC-5, where puzzles unlock at midnight. |
 | `-l, --language <LANGUAGE>` | `rust`, `csharp`, `java`, `python`, `javascript`, `go`, `c`, `cpp`, `ruby` or `bash`. |
 | `--no-submit` | Run the solution but do not submit its answers. |
 | `--all` | `clean` only: also remove downloaded inputs and cached answers. |
@@ -176,7 +176,9 @@ For each of year, day and language, in order:
 1. the command line argument, if given;
 2. the value recovered from the current directory via the template;
 3. a date-based default (the most recent event; today's day during December,
-   otherwise day 1). Language has no default.
+   otherwise day 1). Language has no default. Dates follow UTC-5, Advent of
+   Code's own clock, so a new year and a new day both begin when its puzzle
+   unlocks, not at your local midnight.
 
 The day is checked against the year it belongs to: events up to 2024 run 25
 puzzles, and from 2025 on they run 12. A day past the end of the event is a
