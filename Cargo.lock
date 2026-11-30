@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "aoc-runtime"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "aoc_api",
  "assert_cmd",
