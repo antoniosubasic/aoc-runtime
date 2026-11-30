@@ -14,7 +14,7 @@ use crate::{
     puzzle::{Day, Puzzle, Year},
     template::{Params, TemplateError},
 };
-use chrono::{Datelike, NaiveDate};
+use jiff::civil::Date;
 use std::path::{Path, PathBuf};
 
 /// A fully resolved unit of work.
@@ -186,7 +186,7 @@ struct Project {
 /// Advent of Code begins on 1 December, so before December the current year's
 /// event does not exist yet.
 #[must_use]
-pub fn latest_available_year(today: NaiveDate) -> Year {
+pub fn latest_available_year(today: Date) -> Year {
     let year = today.year();
     let available = if is_december(today) { year } else { year - 1 };
 
@@ -202,9 +202,10 @@ pub fn latest_available_year(today: NaiveDate) -> Year {
 /// Today is clamped to the end of `year`'s event, which is day 12 from
 /// [`Year::FIRST_SHORT`] on.
 #[must_use]
-pub fn default_day(year: Year, today: NaiveDate) -> Day {
+pub fn default_day(year: Year, today: Date) -> Day {
     if is_december(today) {
-        Day::clamped(year, today.day())
+        // jiff stores the day as an `i8`, but it is always 1..=31, so this is lossless.
+        Day::clamped(year, u32::from(today.day().unsigned_abs()))
     } else {
         Day::FIRST
     }
@@ -284,19 +285,19 @@ mod tests {
         Cli::try_parse_from(command_line).expect("arguments should parse")
     }
 
-    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
+    fn date(year: i16, month: i8, day: i8) -> Date {
+        Date::new(year, month, day).expect("valid date")
     }
 
     fn year(year: u16) -> Year {
         Year::new(year).expect("valid year")
     }
 
-    fn resolve_all(args: &[&str], cwd: &str, today: NaiveDate) -> Result<Vec<Plan>, ResolveError> {
+    fn resolve_all(args: &[&str], cwd: &str, today: Date) -> Result<Vec<Plan>, ResolveError> {
         plan(&cli(args), &config(), &rooted(cwd), &FixedClock(today))
     }
 
-    fn resolve_one(args: &[&str], cwd: &str, today: NaiveDate) -> Result<Plan, ResolveError> {
+    fn resolve_one(args: &[&str], cwd: &str, today: Date) -> Result<Plan, ResolveError> {
         resolve_all(args, cwd, today).map(|mut plans| {
             assert_eq!(plans.len(), 1, "a single mode should produce a single plan");
             plans.pop().expect("just asserted there is one")
