@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 From the next release onwards this file is maintained automatically by
 [release-plz](https://release-plz.dev) from the commit history.
 
+## [0.11.0](https://github.com/antoniosubasic/aoc-runtime/compare/v0.10.1...v0.11.0) - 2026-12-20
+
+### Added
+
+- [**breaking**] turn a puzzle's examples into tests with an LLM
+
 ## [0.10.1](https://github.com/antoniosubasic/aoc-runtime/compare/v0.10.0...v0.10.1) - 2026-11-30
 
 ### Fixed
