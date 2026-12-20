@@ -12,11 +12,11 @@
 //! `submit` reads when a part turns out to be solved already - is paced like
 //! any other.
 
-use super::{AocClient, ApiError, Hint, Verdict, throttle::Throttle};
+use super::{AocClient, ApiError, Article, Hint, Verdict, throttle::Throttle};
 use crate::puzzle::{Part, Puzzle};
 use aoc_api::{
     http::{ClientOptions, Request, ReqwestTransport, Response, Transport, TransportError},
-    session,
+    parse, session,
 };
 use std::{error::Error as StdError, future::Future, path::PathBuf};
 use tokio::runtime::{Builder, Runtime};
@@ -109,6 +109,16 @@ impl AocClient for LiveClient {
         })
     }
 
+    fn fetch_page(&self, puzzle: Puzzle) -> Result<String, ApiError> {
+        let coordinates = coordinates(puzzle)?;
+
+        self.runtime.block_on(async {
+            session::puzzle_page(&self.transport, coordinates)
+                .await
+                .map_err(|error| translate(&error, puzzle))
+        })
+    }
+
     fn submit(&self, puzzle: Puzzle, part: Part, answer: &str) -> Result<Verdict, ApiError> {
         let coordinates = coordinates(puzzle)?;
 
@@ -122,6 +132,26 @@ impl AocClient for LiveClient {
             }
         })
     }
+}
+
+/// Every part's article on a puzzle page, part one first.
+///
+/// Reading the page is the client's job, so it is done here even for a page
+/// read back from disk rather than fetched.
+#[must_use]
+pub fn articles(html: &str) -> Vec<Article> {
+    parse::articles(html)
+        .into_iter()
+        .map(|article| Article {
+            part: match article.part {
+                aoc_api::Part::One => Part::One,
+                aoc_api::Part::Two => Part::Two,
+            },
+            html: article.html,
+            text: article.text,
+            code_blocks: article.code_blocks,
+        })
+        .collect()
 }
 
 /// The client's own coordinates for a puzzle.

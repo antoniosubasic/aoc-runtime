@@ -60,6 +60,18 @@ pub enum Plan {
         /// The puzzle to open.
         puzzle: Puzzle,
     },
+    /// Extract a puzzle's samples and write them as tests.
+    Samples {
+        /// The puzzle whose samples are wanted.
+        puzzle: Puzzle,
+        /// The language the tests are written in.
+        language: Language,
+        /// The project directory.
+        project: PathBuf,
+        /// Whether every visible part is extracted again from the stored
+        /// page, rather than only the parts that have no samples yet.
+        refresh: bool,
+    },
     /// Empty the state directory.
     Clean {
         /// Whether cached inputs and answers go too, rather than build output
@@ -82,7 +94,8 @@ pub enum Plan {
 /// # Errors
 ///
 /// Returns [`ResolveError::CleanOnlyFlag`] if `--all` or `--yes` was given
-/// without `clean`, [`ResolveError::LanguageRequired`] if a mode needs a
+/// without `clean`, [`ResolveError::ModeOnlyFlag`] if `--refresh` was given
+/// without `samples`, [`ResolveError::LanguageRequired`] if a mode needs a
 /// language and none could be determined, [`ResolveError::DayOutOfRange`] if a
 /// mode names a puzzle the event never had, or [`ResolveError::Template`] if
 /// the template's matcher cannot be compiled. Either way nothing is returned,
@@ -102,6 +115,12 @@ pub fn plan(
         if cli.yes {
             return Err(ResolveError::CleanOnlyFlag { flag: "yes" });
         }
+    }
+    if cli.refresh && !cli.modes.contains(&Mode::Samples) {
+        return Err(ResolveError::ModeOnlyFlag {
+            flag: "refresh",
+            mode: Mode::Samples,
+        });
     }
 
     let today = clock.today();
@@ -160,6 +179,15 @@ pub fn plan(
                         puzzle: project.puzzle,
                         language: project.language,
                         project: project.path,
+                    }
+                }
+                Mode::Samples => {
+                    let project = with_project()?;
+                    Plan::Samples {
+                        puzzle: project.puzzle,
+                        language: project.language,
+                        project: project.path,
+                        refresh: cli.refresh,
                     }
                 }
                 Mode::Path => Plan::Path {
@@ -229,6 +257,14 @@ pub enum ResolveError {
         /// The flag's long name, without its dashes.
         flag: &'static str,
     },
+    /// A flag only one mode understands was given without that mode.
+    #[error("`--{flag}` applies to `{mode}` only, which is not among the modes given")]
+    ModeOnlyFlag {
+        /// The flag's long name, without its dashes.
+        flag: &'static str,
+        /// The mode it belongs to.
+        mode: Mode,
+    },
     /// The requested day is past the end of the requested event.
     #[error("{year} has no day {day} - that event ends on day {}", .year.last_day())]
     DayOutOfRange {
@@ -269,6 +305,7 @@ mod tests {
             state_dir: rooted("/home/tester/.local/state/aoc"),
             cwd: rooted(cwd),
             session_cookie: None,
+            llm_key: None,
         }
     }
 
@@ -308,6 +345,7 @@ mod tests {
         match plan {
             Plan::Run { puzzle, .. }
             | Plan::Init { puzzle, .. }
+            | Plan::Samples { puzzle, .. }
             | Plan::Url { puzzle }
             | Plan::Open { puzzle } => Some(*puzzle),
             Plan::Path { .. } | Plan::Code { .. } | Plan::Clean { .. } => None,
@@ -318,6 +356,7 @@ mod tests {
         match plan {
             Plan::Run { project, .. }
             | Plan::Init { project, .. }
+            | Plan::Samples { project, .. }
             | Plan::Path { project }
             | Plan::Code { project } => Some(project),
             Plan::Url { .. } | Plan::Open { .. } | Plan::Clean { .. } => None,
@@ -622,6 +661,51 @@ mod tests {
                 ]
             ),
             "{plans:?}"
+        );
+    }
+
+    #[test]
+    fn samples_name_the_project_and_carry_refresh() {
+        let plan = resolve_one(
+            &["samples", "--refresh"],
+            "/root/2024/day07/rust",
+            date(2024, 12, 7),
+        )
+        .expect("plan should resolve");
+
+        let Plan::Samples {
+            puzzle,
+            language,
+            project,
+            refresh,
+        } = plan
+        else {
+            panic!("expected a samples plan, got {plan:?}");
+        };
+        assert_eq!(puzzle.slug(), "2024-07");
+        assert_eq!(language, Language::Rust);
+        assert!(project.ends_with(Path::new("2024").join("day07").join("rust")));
+        assert!(refresh);
+    }
+
+    #[test]
+    fn refresh_is_refused_without_samples() {
+        let error = resolve_all(
+            &["run", "--refresh"],
+            "/root/2024/day07/rust",
+            date(2024, 12, 7),
+        )
+        .expect_err("refresh belongs to samples");
+
+        assert!(
+            matches!(
+                error,
+                ResolveError::ModeOnlyFlag {
+                    flag: "refresh",
+                    mode: Mode::Samples
+                }
+            ),
+            "{error:?}"
         );
     }
 

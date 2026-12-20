@@ -22,15 +22,22 @@ name = "aoc"
 path = "src/main.rs"
 
 [dependencies]
-aoc_api = "5.0.0"
+aoc_api = "5.1.0"
 clap = { version = "4.5.41", features = ["derive"] }
 colored = "3.0.0"
 dirs = "7.0.0"
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 open = "5.4.2"
 regex = "1.11.1"
+# blocking and rustls only: the same client aoc_api already builds on, so the
+# LLM endpoint adds no second HTTP or TLS stack
+reqwest = { version = "0.13.4", default-features = false, features = [
+  "blocking",
+  "rustls",
+] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde-saphyr = { version = "1.1.0", default-features = false, features = ["deserialize"] }
+serde_json = "1.0.140"
 thiserror = "2.0.12"
 tokio = { version = "1.47.0", features = ["rt"] }
 

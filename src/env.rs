@@ -20,8 +20,11 @@ pub const CONFIG_DIR_VAR: &str = "AOC_CONFIG_DIR";
 /// Environment variable holding the Advent of Code session cookie.
 pub const SESSION_VAR: &str = "AOC_SESSION";
 
+/// Environment variable holding the API key for the samples LLM endpoint.
+pub const LLM_KEY_VAR: &str = "AOC_LLM_KEY";
+
 /// Where the tool reads and writes, and where it was invoked from.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Env {
     /// The user's home directory, used to expand a leading `~` in templates.
     pub home: PathBuf,
@@ -37,6 +40,25 @@ pub struct Env {
     /// A session cookie supplied through the environment, which takes
     /// precedence over the one in the configuration file.
     pub session_cookie: Option<String>,
+    /// An API key for the samples LLM endpoint supplied through the
+    /// environment, which takes precedence over the key file.
+    pub llm_key: Option<String>,
+}
+
+/// Reports only whether each secret is present, so no `{:?}` of an [`Env`]
+/// can leak the session cookie or the LLM key.
+impl std::fmt::Debug for Env {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Env")
+            .field("home", &self.home)
+            .field("config_dir", &self.config_dir)
+            .field("config_file", &self.config_file)
+            .field("state_dir", &self.state_dir)
+            .field("cwd", &self.cwd)
+            .field("has_session_cookie", &self.session_cookie.is_some())
+            .field("has_llm_key", &self.llm_key.is_some())
+            .finish()
+    }
 }
 
 impl Env {
@@ -77,6 +99,7 @@ impl Env {
             config_file,
             cwd,
             session_cookie: non_empty_var(SESSION_VAR),
+            llm_key: non_empty_var(LLM_KEY_VAR),
         })
     }
 }

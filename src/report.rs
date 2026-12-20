@@ -27,6 +27,9 @@ pub enum Event {
     },
     /// A non-fatal problem.
     Warning(String),
+    /// Progress worth a line on standard error, such as what became of each
+    /// extracted sample.
+    Info(String),
 }
 
 /// Receives [`Event`]s and presents them.
@@ -56,6 +59,11 @@ pub trait Reporter {
     /// Emits a non-fatal problem.
     fn warn(&mut self, text: &str) {
         self.report(Event::Warning(text.to_owned()));
+    }
+
+    /// Emits a line of progress.
+    fn info(&mut self, text: &str) {
+        self.report(Event::Info(text.to_owned()));
     }
 }
 
@@ -96,6 +104,7 @@ impl Reporter for TermReporter {
                 }
             },
             Event::Warning(text) => eprintln!("{} {text}", "warning:".yellow().bold()),
+            Event::Info(text) => eprintln!("{text}"),
         }
     }
 }
@@ -188,6 +197,16 @@ pub(crate) mod recording {
                 .iter()
                 .filter(|event| matches!(event, Event::Answer { .. }))
                 .cloned()
+                .collect()
+        }
+
+        pub(crate) fn infos(&self) -> Vec<&str> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Info(text) => Some(text.as_str()),
+                    _ => None,
+                })
                 .collect()
         }
 

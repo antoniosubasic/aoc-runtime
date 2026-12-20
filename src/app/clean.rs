@@ -14,7 +14,8 @@
 use crate::{app::App, error::Error};
 
 impl App<'_> {
-    /// Removes build output, and with `all` the cached inputs and answers too.
+    /// Removes build output, and with `all` the cached inputs, answers, pages
+    /// and samples too.
     ///
     /// Returns without removing anything if the user declines; that is an
     /// answer, not a failure, so the modes after this one still run.
@@ -33,10 +34,11 @@ impl App<'_> {
         // Nothing is at stake when nothing was ever downloaded or accepted, and
         // asking anyway would fail an unattended `clean --all` that has no work
         // to do.
-        if count > 0 || !self.cache.is_empty() {
+        if count > 0 || !self.cache.is_empty() || self.samples.count() > 0 {
             let question = format!(
-                "remove all build output, {count} downloaded {} and every cached answer? \
-                 the inputs will be downloaded again on the next run",
+                "remove all build output, {count} downloaded {}, every cached answer and \
+                 every stored puzzle page and sample? the inputs will be downloaded again \
+                 on the next run",
                 if count == 1 { "input" } else { "inputs" },
             );
 
@@ -47,6 +49,7 @@ impl App<'_> {
 
         self.builds.clear()?;
         self.inputs.clear()?;
+        self.samples.clear()?;
         self.cache.clear()
     }
 }
@@ -84,6 +87,10 @@ mod tests {
             .store(puzzle(), "1227\n")
             .expect("store an input");
         harness.cache.record(puzzle(), Part::One, "1227");
+        harness
+            .samples
+            .store_page(puzzle(), "<article></article>")
+            .expect("store a page");
 
         let stamp = state.join(LAST_REQUEST_FILE);
         fs::write(&stamp, "99000000000000").expect("seed the request stamp");
@@ -132,7 +139,25 @@ mod tests {
         assert!(!state.join("builds").exists(), "build output survived");
         assert!(!harness.inputs.holds(puzzle()), "the input survived");
         assert_eq!(harness.cache.correct(puzzle(), Part::One), None);
+        assert_eq!(harness.samples.page(puzzle()).expect("read"), None);
         assert!(stamp.is_file(), "the request stamp was removed");
+    }
+
+    #[test]
+    fn a_bare_clean_keeps_stored_pages() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut harness = Harness::new(root.path());
+        harness
+            .samples
+            .store_page(puzzle(), "<article></article>")
+            .expect("store a page");
+
+        harness
+            .app()
+            .execute(Plan::Clean { all: false })
+            .expect("cleaning should succeed");
+
+        assert!(harness.samples.page(puzzle()).expect("read").is_some());
     }
 
     #[test]

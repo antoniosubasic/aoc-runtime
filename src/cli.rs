@@ -14,6 +14,8 @@ use jiff::civil::Date;
 use std::{fmt, path::PathBuf};
 
 /// Automate the Advent of Code loop: scaffold, run and submit solutions.
+// Each flag is a switch of its own on the command line, so a bool is what it is.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 #[command(
     name = "aoc",
@@ -52,6 +54,10 @@ pub struct Cli {
     #[arg(long)]
     pub yes: bool,
 
+    /// Extract every part again from the stored page (samples only)
+    #[arg(long)]
+    pub refresh: bool,
+
     /// Use this config file instead of the default location
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
@@ -74,6 +80,9 @@ pub enum Mode {
     Open,
     /// Remove build output, and with `--all` every cached input and answer.
     Clean,
+    /// Extract the puzzle's examples with the configured LLM and write them as
+    /// tests.
+    Samples,
 }
 
 impl Mode {
@@ -94,6 +103,7 @@ impl Mode {
             Self::Url => "url",
             Self::Open => "open",
             Self::Clean => "clean",
+            Self::Samples => "samples",
         }
     }
 }
