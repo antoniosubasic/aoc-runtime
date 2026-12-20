@@ -37,8 +37,43 @@ fn help_works_without_a_config_file() {
         .stdout(predicate::str::contains("- url:"))
         .stdout(predicate::str::contains("- clean:"))
         .stdout(predicate::str::contains("- open:"))
+        .stdout(predicate::str::contains("- samples:"))
         .stdout(predicate::str::contains("Puzzle year"))
         .stdout(predicate::str::contains("Solution language"));
+}
+
+#[test]
+fn samples_without_an_endpoint_say_what_to_configure() {
+    let fixture = Fixture::new();
+    let project = fixture.project("2024/day01/rust");
+    fs::create_dir_all(&project).expect("create project");
+
+    fixture
+        .command_in(&project)
+        .arg("samples")
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "no samples endpoint is configured",
+        ))
+        .stderr(predicate::str::contains("samples.endpoint"));
+
+    assert!(!project.join("src").join("samples.rs").exists());
+}
+
+#[test]
+fn refresh_applies_to_samples_only() {
+    let fixture = Fixture::new();
+
+    fixture
+        .command()
+        .args(["run", "--refresh"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "`--refresh` applies to `samples` only",
+        ));
 }
 
 #[test]

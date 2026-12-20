@@ -4,6 +4,13 @@
 //! template_path: "~/projects/aoc/{{year}}/day{{pad day}}/{{language}}"
 //! cookie: "<advent of code session cookie>"
 //! editor: "code"
+//! samples:
+//!   endpoint: "http://localhost:11434/v1"
+//!   model: "qwen2.5-coder:14b"
+//!   on_init: false
+//!   parameters: auto
+//!   modified: keep
+//!   attach_input: true
 //! ```
 //!
 //! Only `template_path` is required. The template is parsed - and therefore
@@ -12,7 +19,8 @@
 //! The cookie may instead live in a [`COOKIE_FILE_NAME`] file in the
 //! configuration directory, holding nothing but the cookie, so the
 //! configuration itself carries no secret and can be committed alongside other
-//! dotfiles.
+//! dotfiles. The key for the samples endpoint works the same way, through
+//! [`LLM_KEY_FILE_NAME`] or `$AOC_LLM_KEY`, and never lives in the file.
 
 use crate::{env::Env, template::Template};
 use serde::{Deserialize, de::IgnoredAny};
@@ -29,6 +37,10 @@ pub const DEFAULT_EDITOR: &str = "code";
 /// configuration itself does not carry one.
 pub const COOKIE_FILE_NAME: &str = "COOKIE";
 
+/// The file read from [`Env::config_dir`] as the samples endpoint's API key
+/// when the environment does not carry one.
+pub const LLM_KEY_FILE_NAME: &str = "LLM_KEY";
+
 /// Validated configuration.
 #[derive(Clone)]
 pub struct Config {
@@ -40,6 +52,84 @@ pub struct Config {
     pub editor: String,
     /// The directory the configuration was loaded from.
     pub config_dir: PathBuf,
+    /// How `aoc samples` reaches its LLM and what it keeps.
+    pub samples: SamplesConfig,
+}
+
+/// How `aoc samples` treats a sample whose parameters differ from the real
+/// input's, such as a smaller grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Parameters {
+    /// Pass the parameters to the part's function, the sample's values in its
+    /// test and the real ones from `main`.
+    #[default]
+    Auto,
+    /// Write the sample as an ignored test, leaving its parameters to you.
+    Skip,
+}
+
+/// What `aoc samples` does with a sample the LLM had to change, so that its
+/// input or a parameter value does not appear in the puzzle text as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modified {
+    /// Write it, labelled as modified.
+    #[default]
+    Keep,
+    /// Leave it out.
+    Drop,
+}
+
+/// Settings for `aoc samples`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SamplesConfig {
+    /// The base URL of an OpenAI-compatible API, such as
+    /// `http://localhost:11434/v1`.
+    pub endpoint: Option<String>,
+    /// The model the endpoint should use.
+    pub model: Option<String>,
+    /// The endpoint's API key, if it needs one.
+    pub key: Option<String>,
+    /// Whether `aoc init` runs `aoc samples` once it has scaffolded a project.
+    pub on_init: bool,
+    /// How samples with parameters of their own are treated.
+    pub parameters: Parameters,
+    /// What happens to a sample that does not appear in the puzzle as it is.
+    pub modified: Modified,
+    /// Whether the opening lines of the real input are sent to the LLM, so it
+    /// can see what an input has to look like.
+    pub attach_input: bool,
+}
+
+impl Default for SamplesConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            model: None,
+            key: None,
+            on_init: false,
+            parameters: Parameters::default(),
+            modified: Modified::default(),
+            attach_input: true,
+        }
+    }
+}
+
+/// Reports only whether a key is present, for the same reason [`Config`]
+/// hides the cookie.
+impl std::fmt::Debug for SamplesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SamplesConfig")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("has_key", &self.key.is_some())
+            .field("on_init", &self.on_init)
+            .field("parameters", &self.parameters)
+            .field("modified", &self.modified)
+            .field("attach_input", &self.attach_input)
+            .finish()
+    }
 }
 
 /// Reports only whether a cookie is present, so no `{:?}` of a [`Config`] -
@@ -52,6 +142,7 @@ impl std::fmt::Debug for Config {
             .field("has_cookie", &self.cookie.is_some())
             .field("editor", &self.editor)
             .field("config_dir", &self.config_dir)
+            .field("samples", &self.samples)
             .finish()
     }
 }
@@ -66,7 +157,28 @@ struct RawConfig {
     cookie: Option<String>,
     #[serde(default)]
     editor: Option<String>,
+    #[serde(default)]
+    samples: Option<RawSamples>,
     // Only the keys are wanted, to warn about them; `IgnoredAny` skips each value.
+    #[allow(clippy::zero_sized_map_values)]
+    #[serde(flatten)]
+    unknown: BTreeMap<String, IgnoredAny>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSamples {
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    on_init: Option<bool>,
+    #[serde(default)]
+    parameters: Option<Parameters>,
+    #[serde(default)]
+    modified: Option<Modified>,
+    #[serde(default)]
+    attach_input: Option<bool>,
     #[allow(clippy::zero_sized_map_values)]
     #[serde(flatten)]
     unknown: BTreeMap<String, IgnoredAny>,
@@ -94,7 +206,19 @@ impl Config {
         let (mut config, mut warnings) = Self::from_yaml(&contents, env)?;
 
         if config.cookie.is_none() {
-            config.cookie = read_cookie(&env.config_dir.join(COOKIE_FILE_NAME), &mut warnings);
+            config.cookie = read_secret(
+                &env.config_dir.join(COOKIE_FILE_NAME),
+                "cookie file",
+                &mut warnings,
+            );
+        }
+
+        if config.samples.key.is_none() {
+            config.samples.key = read_secret(
+                &env.config_dir.join(LLM_KEY_FILE_NAME),
+                "LLM key file",
+                &mut warnings,
+            );
         }
 
         Ok((config, warnings))
@@ -102,7 +226,7 @@ impl Config {
 
     /// Parses configuration from a YAML document, resolving paths and the
     /// session cookie against `env`. Unlike [`Config::load`], this does not
-    /// fall back to the cookie file.
+    /// fall back to the cookie or LLM key files.
     ///
     /// # Errors
     ///
@@ -116,7 +240,11 @@ impl Config {
             })?;
 
         let mut warnings = Vec::new();
-        for key in raw.unknown.keys() {
+        let nested = raw
+            .samples
+            .iter()
+            .flat_map(|samples| samples.unknown.keys().map(|key| format!("samples.{key}")));
+        for key in raw.unknown.keys().cloned().chain(nested) {
             warnings.push(format!(
                 "ignoring unknown key `{key}` in {}",
                 env.config_file.display()
@@ -148,6 +276,7 @@ impl Config {
                 cookie,
                 editor: trimmed(raw.editor).unwrap_or_else(|| DEFAULT_EDITOR.to_owned()),
                 config_dir: env.config_dir.clone(),
+                samples: samples_config(raw.samples, env),
             },
             warnings,
         ))
@@ -167,13 +296,34 @@ fn read_config(path: &Path) -> Result<String, ConfigError> {
     }
 }
 
-fn read_cookie(path: &Path, warnings: &mut Vec<Warning>) -> Option<String> {
+fn samples_config(raw: Option<RawSamples>, env: &Env) -> SamplesConfig {
+    let defaults = SamplesConfig::default();
+    let key = trimmed(env.llm_key.clone());
+
+    let Some(raw) = raw else {
+        return SamplesConfig { key, ..defaults };
+    };
+
+    SamplesConfig {
+        // The endpoint is a base URL that paths are appended to, so a trailing
+        // slash would double up.
+        endpoint: trimmed(raw.endpoint).map(|endpoint| endpoint.trim_end_matches('/').to_owned()),
+        model: trimmed(raw.model),
+        key,
+        on_init: raw.on_init.unwrap_or(defaults.on_init),
+        parameters: raw.parameters.unwrap_or(defaults.parameters),
+        modified: raw.modified.unwrap_or(defaults.modified),
+        attach_input: raw.attach_input.unwrap_or(defaults.attach_input),
+    }
+}
+
+fn read_secret(path: &Path, what: &str, warnings: &mut Vec<Warning>) -> Option<String> {
     match fs::read_to_string(path) {
         Ok(contents) => trimmed(Some(contents)),
         Err(source) if source.kind() == io::ErrorKind::NotFound => None,
         Err(source) => {
             warnings.push(format!(
-                "ignoring unreadable cookie file {}: {source}",
+                "ignoring unreadable {what} {}: {source}",
                 path.display()
             ));
             None
@@ -293,6 +443,7 @@ mod tests {
             state_dir: rooted("/home/tester/.local/state/aoc"),
             cwd: rooted("/home/tester"),
             session_cookie: None,
+            llm_key: None,
         }
     }
 
@@ -512,6 +663,83 @@ mod tests {
         assert_eq!(config.cookie, None);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("cookies"), "{warnings:?}");
+    }
+
+    #[test]
+    fn samples_are_off_and_send_the_input_excerpt_by_default() {
+        let (config, warnings) =
+            load(&document("/aoc/{{year}}/day{{day}}", "")).expect("config should load");
+
+        assert_eq!(config.samples, SamplesConfig::default());
+        assert_eq!(config.samples.endpoint, None);
+        assert!(!config.samples.on_init);
+        assert_eq!(config.samples.parameters, Parameters::Auto);
+        assert_eq!(config.samples.modified, Modified::Keep);
+        assert!(config.samples.attach_input);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn reads_every_samples_setting() {
+        let (config, warnings) = load(&document(
+            "/aoc/{{year}}/day{{day}}",
+            "samples:\n  endpoint: \"http://localhost:11434/v1/\"\n  model: small\n  \
+             on_init: true\n  parameters: skip\n  modified: drop\n  attach_input: false\n",
+        ))
+        .expect("config should load");
+
+        assert_eq!(
+            config.samples,
+            SamplesConfig {
+                endpoint: Some("http://localhost:11434/v1".to_owned()),
+                model: Some("small".to_owned()),
+                key: None,
+                on_init: true,
+                parameters: Parameters::Skip,
+                modified: Modified::Drop,
+                attach_input: false,
+            }
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn an_unknown_samples_key_produces_a_warning() {
+        let (_, warnings) = load(&document(
+            "/aoc/{{year}}/day{{day}}",
+            "samples:\n  send_input: false\n",
+        ))
+        .expect("config should load");
+
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("`samples.send_input`"), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_llm_key_comes_from_the_environment_before_the_key_file() {
+        let (dir, mut env) = fixture(&document("/aoc/{{year}}/day{{day}}", ""), None);
+        fs::write(dir.path().join(LLM_KEY_FILE_NAME), "from-file\n").expect("write key file");
+
+        let (from_file, _) = Config::load(&env).expect("config should load");
+        env.llm_key = Some("from-env".to_owned());
+        let (from_env, _) = Config::load(&env).expect("config should load");
+
+        assert_eq!(from_file.samples.key.as_deref(), Some("from-file"));
+        assert_eq!(from_env.samples.key.as_deref(), Some("from-env"));
+    }
+
+    #[test]
+    fn debug_output_redacts_the_llm_key() {
+        let mut env = env();
+        env.llm_key = Some("sk-secret".to_owned());
+        let (config, _) = Config::from_yaml(&document("/aoc/{{year}}/day{{day}}", ""), &env)
+            .expect("config should load");
+
+        let debug = format!("{config:?} {env:?}");
+
+        assert!(!debug.contains("sk-secret"), "{debug}");
+        assert!(debug.contains("has_key: true"), "{debug}");
+        assert!(debug.contains("has_llm_key: true"), "{debug}");
     }
 
     #[test]

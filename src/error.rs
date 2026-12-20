@@ -4,7 +4,8 @@
 //! enum is the union the command handlers return.
 
 use crate::{
-    aoc::ApiError, config::ConfigError, env::EnvError, process::ProcessError, resolve::ResolveError,
+    aoc::ApiError, config::ConfigError, env::EnvError, process::ProcessError,
+    resolve::ResolveError, samples::SamplesError,
 };
 use std::{io, path::Path, path::PathBuf};
 
@@ -30,6 +31,10 @@ pub enum Error {
     /// A request to Advent of Code failed.
     #[error(transparent)]
     Api(#[from] ApiError),
+
+    /// Samples could not be extracted.
+    #[error(transparent)]
+    Samples(#[from] SamplesError),
 
     /// The project directory does not exist yet.
     #[error("project does not exist: {path}\n\ncreate it with `aoc init`")]

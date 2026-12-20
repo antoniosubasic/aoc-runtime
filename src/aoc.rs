@@ -125,7 +125,21 @@ fn describe(wait: Duration) -> String {
     parts.join(" ")
 }
 
-/// Reads puzzle input and submits answers.
+/// One part's description on a puzzle page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Article {
+    /// The part the article describes.
+    pub part: Part,
+    /// The article's markup as the page has it.
+    pub html: String,
+    /// The article's text, markup dropped and entities decoded.
+    pub text: String,
+    /// The article's preformatted blocks as the puzzle shows them, spaces
+    /// that line a block up included.
+    pub code_blocks: Vec<String>,
+}
+
+/// Reads puzzle input and pages, and submits answers.
 pub trait AocClient {
     /// Downloads the puzzle input.
     ///
@@ -134,6 +148,15 @@ pub trait AocClient {
     /// Returns [`ApiError`] if the request fails or the response cannot be
     /// interpreted.
     fn fetch_input(&self, puzzle: Puzzle) -> Result<String, ApiError>;
+
+    /// Downloads the puzzle's page, which describes part two only once part
+    /// one is solved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] if the request fails or the response cannot be
+    /// interpreted.
+    fn fetch_page(&self, puzzle: Puzzle) -> Result<String, ApiError>;
 
     /// Submits an answer and reports how the site responded.
     ///
@@ -192,6 +215,8 @@ pub(crate) mod fake {
     pub(crate) struct FakeClient {
         verdicts: RefCell<VecDeque<Result<Verdict, ApiError>>>,
         input: Option<String>,
+        pages: RefCell<VecDeque<String>>,
+        page_requests: RefCell<usize>,
         submitted: RefCell<Vec<(Puzzle, Part, String)>>,
     }
 
@@ -205,6 +230,16 @@ pub(crate) mod fake {
                 input: Some(input.to_owned()),
                 ..Self::default()
             }
+        }
+
+        /// Queues a page for the next [`AocClient::fetch_page`].
+        pub(crate) fn push_page(&self, page: &str) -> &Self {
+            self.pages.borrow_mut().push_back(page.to_owned());
+            self
+        }
+
+        pub(crate) fn page_requests(&self) -> usize {
+            *self.page_requests.borrow()
         }
 
         pub(crate) fn push(&self, verdict: Verdict) -> &Self {
@@ -222,6 +257,14 @@ pub(crate) mod fake {
             self.input
                 .clone()
                 .ok_or_else(|| ApiError::Transport("no input configured".to_owned()))
+        }
+
+        fn fetch_page(&self, _puzzle: Puzzle) -> Result<String, ApiError> {
+            *self.page_requests.borrow_mut() += 1;
+            self.pages
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| ApiError::Transport("no page configured".to_owned()))
         }
 
         fn submit(&self, puzzle: Puzzle, part: Part, answer: &str) -> Result<Verdict, ApiError> {

@@ -6,7 +6,8 @@ This file provides guidance to coding agents working with code in this repositor
 
 `aoc-runtime` is a Rust CLI (`aoc`) that automates the Advent of Code loop: it works out which
 puzzle you mean from the current directory, scaffolds the project, downloads the input, runs the
-solution and submits the answers it prints. The crate is a library (`aoc_runtime`, `src/lib.rs`)
+solution and submits the answers it prints. With an LLM endpoint configured, `aoc samples` also
+turns the puzzle's examples into tests. The crate is a library (`aoc_runtime`, `src/lib.rs`)
 plus a thin binary (`src/main.rs`).
 
 ## Commands
@@ -49,9 +50,9 @@ src/cli.rs      src/env.rs          src/config.rs      src/resolve.rs           
   name a puzzle, and `--all`/`--yes` are refused unless `clean` is among the modes rather than
   being ignored.
 * **`app.rs`** holds every injected dependency (`CommandRunner`, `AocClient`, `AnswerCache`,
-  `InputStore`, `Reporter`, `Confirm`). `App::execute_all` walks the plans in order and stops at
-  the first failure; `execute` dispatches one of them on `Plan`. `app/run.rs`, `app/init.rs` and
-  `app/clean.rs` are the three real handlers.
+  `InputStore`, `Llm`, `SampleStore`, `Reporter`, `Confirm`). `App::execute_all` walks the plans
+  in order and stops at the first failure; `execute` dispatches one of them on `Plan`.
+  `app/run.rs`, `app/init.rs`, `app/clean.rs` and `app/samples.rs` are the real handlers.
 
 ### Everything external sits behind a trait
 
@@ -67,6 +68,7 @@ toolchain or a real calendar.
 | `report::Reporter` | `TermReporter` | `report::recording::RecordingReporter` |
 | `report::Confirm` | `TermConfirm` | `report::scripted::ScriptedConfirm` |
 | `aoc::throttle::Timer` | `SystemTimer` | fake in that module's tests |
+| `llm::Llm` | `llm::live::LiveLlm` | `llm::fake::FakeLlm` |
 
 Handlers emit semantic `report::Event`s rather than printing, so tests assert on what happened, not
 on ANSI escapes. Keep `Event::Data` (paths, URLs) on stdout and everything else on stderr —
@@ -139,10 +141,37 @@ duplicate. `Language::build_directory` is the single place that split is written
 I/O and `app/run.rs` creates a directory only when that method names one, so neither a managed nor
 an interpreted language leaves an empty one behind.
 
+### Sample tests
+
+`samples.rs` is the domain: `extract` asks the LLM for one part's examples (`Candidate`s) and
+`check` holds them against the page's `Article`s before anything is kept. The checks are the point
+of the feature, so do not loosen them to make a model look better: an answer must appear in that
+part's own text (as a value of its own, via `mentions`), an input matching a page block once
+spacing is ignored takes the block's exact text, anything not on the page is `modified`
+(kept or dropped by `samples.modified`), a multi-line answer is a picture and is dropped, and all
+tested samples of one part must share the same parameters because they call one function.
+`SampleSet` is what is stored: the samples, the parts already `extracted` (so a part whose
+samples were all dropped is not asked about again), and the `contract` (signatures) `main.rs` was
+last fitted to — the code-edit call happens only when that changes.
+
+`samples/store.rs` keeps the page (`pages/<slug>.html`), the set (`samples/<slug>.json`) and the
+deduplicated inputs (`samples/<slug>/<n>.txt`, linked as `<day>/samples`), keyed by `Puzzle::slug`
+like the other stores. `samples/rust.rs` generates `src/samples.rs` deterministically — inputs via
+`include_str!("../../samples/<n>.txt")`, answers as `{:?}` literals — and builds the prompt that
+has the LLM fit `src/main.rs` to `part1`/`part2` signatures. The LLM edit is deliberately
+unconstrained (enabling samples means agreeing to it); the only thing the tool adds is the
+`#[cfg(test)] mod samples;` line if the reply forgot it. Only Rust has a generator so far;
+`SamplesError::Unsupported` refuses the rest before any request is made.
+
+`llm/live.rs` speaks the OpenAI-compatible chat-completions API through reqwest's blocking client
+(the same reqwest aoc_api uses, so no second HTTP/TLS stack), asks for `json_schema` structured
+output and repeats a 400/422 once without it. It is not Advent of Code, so it is not throttled and
+must never be handed the session cookie.
+
 ### Errors
 
 Each module owns a typed error (`ConfigError`, `ResolveError`, `ProcessError`, `ApiError`,
-`TemplateError`, `EnvError`); `error::Error` is the union handlers return, mostly via
+`TemplateError`, `EnvError`, `SamplesError`, `LlmError`); `error::Error` is the union handlers return, mostly via
 `#[error(transparent)]`. Use `IoResultExt::io_context("verb phrase", path)` for filesystem failures
 so the message names both the action and the path. `error::report` walks the `source` chain.
 
@@ -164,19 +193,28 @@ and the README documents these guarantees to users. Treat them as invariants:
   project costs a link rather than a request. Do not "fix" a missing `input.txt` by refetching.
 * Accepted answers are cached (`aoc/cache.rs`) so a solved part is verified locally instead of
   re-submitted.
+* A puzzle page is downloaded at most twice, by `aoc samples` only (`App::page` in
+  `app/samples.rs`): once when `SampleStore` holds none, and once more when the stored page shows
+  part one alone *and* the answer cache records part one as accepted. `--refresh` re-reads the
+  stored page and never downloads. Do not "fix" a stale page by refetching on every run.
+* `attach_input` sends an excerpt of the user's input to the configured LLM endpoint — the one
+  place the tool hands puzzle data to a third party. It reads from `InputStore` only; it must never
+  trigger a download, and the session cookie never goes to that endpoint.
 * With no session cookie there is no client at all — a run provably cannot make a request.
 * `aoc open` hands the puzzle URL to the OS link handler (`open::that`) and makes no request of
   its own, so it needs no throttle and does not widen the rule above. Keep it that way: it is the
   user's browser visiting the site, not the tool.
 * `aoc clean` never removes `throttle::LAST_REQUEST_FILE`. The stamp sits at the root of the state
-  directory rather than inside `builds/`, `inputs/` or `answers/`, so `app/clean.rs` preserves it
-  by construction — do not "tidy" that into removing the state directory wholesale. `clean --all`
-  does delete inputs, which is the one way the download-once rule is ever undone; that is why it
+  directory rather than inside `builds/`, `inputs/`, `answers/`, `pages/` or `samples/`, so
+  `app/clean.rs` preserves it by construction — do not "tidy" that into removing the state
+  directory wholesale. `clean --all` does delete inputs and stored pages, which is the one way the
+  download-once and download-twice rules are ever undone; that is why it
   is the only thing in the tool that asks the user first (`report::Confirm`), and why it refuses
   outright when there is no terminal to ask on and no `--yes`.
-* The cookie is never printed. `Config` and `App` both have hand-written `Debug` impls that report
-  `has_cookie`/`has_client` instead of the value; do not derive `Debug` on anything that can hold
-  the cookie.
+* The cookie is never printed. `Config`, `Env` and `App` have hand-written `Debug` impls that
+  report `has_cookie`/`has_session_cookie`/`has_client` instead of the value; do not derive `Debug`
+  on anything that can hold the cookie. The LLM key gets the same treatment (`SamplesConfig`,
+  `Env`, `LiveLlm`).
 
 Also note: `LiveClient` is the only module allowed to mention `aoc_api` or `tokio`. It drives a
 current-thread runtime to completion so the rest of the crate stays synchronous. `aoc.rs` owns this

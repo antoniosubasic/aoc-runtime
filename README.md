@@ -8,7 +8,8 @@
 A runtime automation tool for [Advent of Code](https://adventofcode.com). It
 works out which puzzle you mean from the directory you are standing in,
 scaffolds the project, downloads the input, runs your solution and submits the
-answers it prints.
+answers it prints. With an LLM endpoint configured, it can also turn the
+puzzle's own examples into tests — see [Sample tests](#sample-tests).
 
 ```console
 $ cd ~/projects/aoc/2024/day07/rust
@@ -42,6 +43,11 @@ cookie: "53616c7465645f5f..."
 
 # optional: what `aoc code` launches (default: code)
 editor: "code"
+
+# optional: an LLM that turns the puzzle's examples into tests
+samples:
+  endpoint: "http://localhost:11434/v1"
+  model: "qwen2.5-coder:14b"
 ```
 
 | Key | Required | Default | Meaning |
@@ -49,6 +55,7 @@ editor: "code"
 | `template_path` | yes | | Path template for a solution directory. A leading `~` is expanded; the result must be absolute. |
 | `cookie` | no | none | Session cookie, or a `COOKIE` file beside this one. Without it, `aoc` never contacts adventofcode.com. |
 | `editor` | no | `code` | Command run by `aoc code`. |
+| `samples` | no | off | Settings for `aoc samples` — see [Sample tests](#sample-tests). |
 
 To find your session cookie, open adventofcode.com while logged in, and copy
 the value of the `session` cookie from your browser's developer tools. It is a
@@ -115,6 +122,7 @@ aoc [OPTIONS] [MODE]...
 | `url` | Print the puzzle URL |
 | `open` | Open the puzzle in your default browser |
 | `clean` | Remove build output from the state directory |
+| `samples` | Turn the puzzle's examples into tests (needs an [LLM endpoint](#sample-tests)) |
 
 | Option | Description |
 | --- | --- |
@@ -124,6 +132,7 @@ aoc [OPTIONS] [MODE]...
 | `--no-submit` | Run the solution but do not submit its answers. |
 | `--all` | `clean` only: also remove downloaded inputs and cached answers. |
 | `--yes` | `clean --all` only: do not ask for confirmation. |
+| `--refresh` | `samples` only: extract every part again from the stored page. |
 | `--config <FILE>` | Use a specific config file. |
 | `-h, --help` / `-V, --version` | |
 
@@ -151,7 +160,7 @@ which is free to throw away because the next `aoc run` compiles it again:
 
 ```console
 $ aoc clean              # remove every build
-$ aoc clean --all        # also remove downloaded inputs and cached answers
+$ aoc clean --all        # also remove downloaded inputs, cached answers, stored pages and samples
 ```
 
 `--all` is a bigger deal than it looks. Deleting an input means downloading it
@@ -168,6 +177,71 @@ Two things it will never remove:
 * anything outside its own state directory. `rust` and `csharp` build inside
   the project, into the `target/` and `bin/` their own tooling owns, so those
   are `cargo clean` and `dotnet clean`'s business, not `aoc`'s.
+
+### Sample tests
+
+Every puzzle explains itself with an example or two, and the answers it states
+for them make good tests. Reading them off the page is not something markup can
+do reliably — nothing marks which block is an input, which value is its answer,
+or that the example runs on a smaller grid than the real thing — so `aoc
+samples` asks an LLM you configure, then checks what it said against the page
+before writing anything.
+
+```yaml
+samples:
+  endpoint: "http://localhost:11434/v1"   # any OpenAI-compatible API
+  model: "qwen2.5-coder:14b"
+  on_init: false        # also run `aoc samples` at the end of `aoc init`
+  parameters: auto      # auto | skip
+  modified: keep        # keep | drop
+  attach_input: true    # send the opening lines of your input along
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `endpoint` | none | Base URL of an OpenAI-compatible API: Ollama, LM Studio, llama.cpp, vLLM, OpenRouter or OpenAI itself. Without it and `model`, `aoc samples` refuses and nothing is written. |
+| `model` | none | The model the endpoint should use. |
+| `on_init` | `false` | Run `aoc samples` after `aoc init`. A failure there is a warning; the project is scaffolded either way. |
+| `parameters` | `auto` | What to do with an example that needs a value the real input does not, like 2024 day 14's 11×7 grid. `auto` passes it as an argument — the example's value in the test, the real one from `main`. `skip` writes the test as `#[ignore]`d with a note, and leaves it to you. |
+| `modified` | `keep` | What to do with an example the LLM had to rewrite, so it does not appear in the puzzle as it is — such as one given in prose and rebuilt in the input's format. `keep` writes it with a comment saying so; `drop` leaves it out. |
+| `attach_input` | `true` | Send the first ten lines of your real input (each cut to 200 characters) and its line count, so the model can see what an input looks like. |
+
+The key for a hosted endpoint goes in `AOC_LLM_KEY` or a `LLM_KEY` file beside
+`config.yaml`, never in the config itself. Note that `attach_input` sends part of
+your personal input to whichever endpoint you configured; puzzle inputs are not
+meant to be shared, so set it to `false` if the endpoint is not one you run
+yourself.
+
+`aoc samples` writes Rust tests only for now. It:
+
+1. downloads the puzzle page — once for part one, and once more after part
+   one's answer has been accepted, never again after that;
+2. asks the model for each newly visible part's examples and their answers;
+3. keeps an example only if its answer appears in that part's text, puts back
+   any spacing the model lost from a block it copied, and drops answers drawn
+   as pictures;
+4. writes the inputs to `$XDG_STATE_HOME/aoc/samples/<year>-<day>/` and links
+   them as `samples/` beside `input.txt`, then generates `src/samples.rs` with
+   one `#[test]` per example;
+5. has the model fit `src/main.rs` to those tests: a `part1` and a `part2`
+   function, each taking `input: &str` plus any parameters the examples need,
+   called from `main`. A part with no code yet gets a `todo!()` stub.
+
+Turning the feature on means agreeing to let the model edit `src/main.rs`; it
+does so only when the set of functions the tests call changes. Run it again
+after solving part one to add part two's tests — part one's are left as they
+are — and run the tests with `cargo test`. It knows part one is solved from the
+answer `aoc run` recorded; if you submitted on the website instead, one `aoc
+run` records it. `--refresh` re-reads the stored page
+for every part, which costs model calls but no request to the site.
+
+`aoc samples` never overwrites what it did not write: if the day already has a
+`samples` of your own, or `src/samples.rs` is a module you wrote, it stops before
+asking the model anything and names the path in the way.
+
+The sample inputs and the generated tests' answers are puzzle text. If your
+solutions are in a public repository, add `samples/` to its `.gitignore`
+alongside `input.txt`.
 
 ### How values are resolved
 
@@ -291,9 +365,10 @@ directory for you.
 | Variable | Effect |
 | --- | --- |
 | `AOC_SESSION` | Session cookie; overrides `cookie` in the config file and the `COOKIE` file. |
+| `AOC_LLM_KEY` | API key for the `samples` endpoint; overrides the `LLM_KEY` file. |
 | `AOC_CONFIG_DIR` | Configuration directory; overrides the default location. |
 | `XDG_CONFIG_HOME` | Used as `$XDG_CONFIG_HOME/aoc` when set. |
-| `XDG_STATE_HOME` | Where puzzle inputs, compiled binaries, accepted answers and the request throttle are kept. |
+| `XDG_STATE_HOME` | Where puzzle inputs, compiled binaries, accepted answers, puzzle pages, samples and the request throttle are kept. |
 | `NO_COLOR` | Disables coloured output. |
 
 The configuration directory is the first of `--config`'s parent directory,
@@ -333,6 +408,12 @@ you run `aoc` — and the requests that are made are governed as follows.
 - **Accepted answers are cached** by `FileCache` in `src/aoc/cache.rs`, so a
   part that was already solved is verified against the local record instead of
   being re-submitted on every run.
+- **A puzzle page is downloaded at most twice** by `aoc samples` in
+  `src/app/samples.rs`: once when none is stored, and once more when the stored
+  page shows part one alone and the answer cache records part one as accepted.
+  The page is kept in the state directory, so `--refresh` and every other run
+  read the stored copy. Nothing else in the tool reads puzzle pages, and the LLM endpoint is a
+  separate host that never sees your session cookie.
 
 Please do not work around any of these.
 
@@ -345,8 +426,12 @@ $ cargo fmt --all --check
 $ cargo deny check
 ```
 
+`examples/eval_samples.rs` measures a model's sample extraction over a folder of
+saved puzzle pages, and scores it against a hand-checked answer file once there
+is one. Both are puzzle text, so keep them out of the repository.
+
 The crate is a library plus a thin binary. The clock, child processes, the
-Advent of Code API and the terminal each sit behind a trait, so the whole tool
+Advent of Code API, the samples LLM and the terminal each sit behind a trait, so the whole tool
 is testable without a network, a language toolchain or a real calendar.
 
 Releases are handled by [release-plz](https://release-plz.dev): merging the

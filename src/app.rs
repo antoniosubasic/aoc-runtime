@@ -8,21 +8,28 @@
 mod clean;
 mod init;
 mod run;
+mod samples;
 
 use crate::{
     aoc::{AocClient, cache::AnswerCache, input::InputStore},
     build::BuildStore,
     config::Config,
     error::Error,
+    llm::Llm,
     process::{CommandRunner, CommandSpec},
     puzzle::Puzzle,
     report::{Confirm, Reporter},
     resolve::Plan,
+    samples::store::SampleStore,
 };
 use std::path::Path;
 
 /// The file a solution reads its puzzle input from.
 pub const INPUT_FILE_NAME: &str = "input.txt";
+
+/// The link beside each language's project that generated tests read their
+/// sample inputs through.
+pub const SAMPLES_DIR_NAME: &str = "samples";
 
 /// Everything a command handler needs.
 pub struct App<'a> {
@@ -41,6 +48,11 @@ pub struct App<'a> {
     /// Where compiled solutions are built to. Concrete for the same reason as
     /// [`App::inputs`]: it names places on a filesystem.
     pub builds: &'a BuildStore,
+    /// The LLM `aoc samples` asks, absent when no endpoint is configured.
+    pub llm: Option<&'a dyn Llm>,
+    /// Where puzzle pages and extracted samples are kept. Concrete for the
+    /// same reason as [`App::inputs`].
+    pub samples: &'a SampleStore,
     /// Where output goes.
     pub reporter: &'a mut dyn Reporter,
     /// How the user is asked to approve something irreversible.
@@ -52,6 +64,7 @@ impl std::fmt::Debug for App<'_> {
         f.debug_struct("App")
             .field("config", &self.config)
             .field("has_client", &self.client.is_some())
+            .field("has_llm", &self.llm.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -99,6 +112,12 @@ impl App<'_> {
                 Ok(())
             }
             Plan::Open { puzzle } => open_in_browser(&puzzle.url()),
+            Plan::Samples {
+                puzzle,
+                language,
+                project,
+                refresh,
+            } => self.samples(puzzle, language, &project, refresh),
             Plan::Clean { all } => self.clean(all),
         }
     }
@@ -180,8 +199,10 @@ pub(crate) mod testing {
         build::BuildStore,
         config::Config,
         env::Env,
+        llm::fake::FakeLlm,
         process::fake::FakeRunner,
         report::{recording::RecordingReporter, scripted::ScriptedConfirm},
+        samples::store::SampleStore,
     };
     use std::path::Path;
 
@@ -192,6 +213,8 @@ pub(crate) mod testing {
         pub(crate) cache: MemoryCache,
         pub(crate) inputs: InputStore,
         pub(crate) builds: BuildStore,
+        pub(crate) llm: Option<FakeLlm>,
+        pub(crate) samples: SampleStore,
         pub(crate) reporter: RecordingReporter,
         pub(crate) confirm: ScriptedConfirm,
     }
@@ -205,6 +228,8 @@ pub(crate) mod testing {
                 cache: MemoryCache::new(),
                 inputs: InputStore::new(root.join("state")),
                 builds: BuildStore::new(root.join("state")),
+                llm: None,
+                samples: SampleStore::new(root.join("state")),
                 reporter: RecordingReporter::new(),
                 // Nobody to ask unless a test says otherwise, so an
                 // unexpected prompt fails loudly instead of being approved.
@@ -214,6 +239,11 @@ pub(crate) mod testing {
 
         pub(crate) fn with_client(mut self, client: FakeClient) -> Self {
             self.client = Some(client);
+            self
+        }
+
+        pub(crate) fn with_llm(mut self, llm: FakeLlm) -> Self {
+            self.llm = Some(llm);
             self
         }
 
@@ -235,6 +265,8 @@ pub(crate) mod testing {
                 cache: &self.cache,
                 inputs: &self.inputs,
                 builds: &self.builds,
+                llm: self.llm.as_ref().map(|llm| llm as _),
+                samples: &self.samples,
                 reporter: &mut self.reporter,
                 confirm: &mut self.confirm,
             }
@@ -249,6 +281,7 @@ pub(crate) mod testing {
             state_dir: root.join("state"),
             cwd: root.to_path_buf(),
             session_cookie: None,
+            llm_key: None,
         };
 
         // Assembled component by component, and quoted as a single-quoted YAML

@@ -105,6 +105,7 @@ impl Fixture {
             .env("AOC_CONFIG_DIR", self.config_dir())
             .env("XDG_STATE_HOME", self.path.join("state"))
             .env_remove("AOC_SESSION")
+            .env_remove("AOC_LLM_KEY")
             .env("NO_COLOR", "1");
 
         command
@@ -116,6 +117,7 @@ impl Fixture {
             .current_dir(&self.path)
             .env("AOC_CONFIG_DIR", self.path.join("nowhere"))
             .env_remove("AOC_SESSION")
+            .env_remove("AOC_LLM_KEY")
             .env("NO_COLOR", "1");
 
         command
