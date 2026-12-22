@@ -213,10 +213,16 @@ impl RawConfig {
         path: &Path,
         warnings: &mut Vec<Warning>,
     ) -> Result<Self, ConfigError> {
-        let raw: Self = serde_saphyr::from_str(contents).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source: Box::new(source),
-        })?;
+        // A snippet quotes the lines around the error, and the cookie may be
+        // on one of them.
+        let options = serde_saphyr::options! { with_snippet: false };
+        let raw: Self =
+            serde_saphyr::from_str_with_options(contents, options).map_err(|source| {
+                ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    source: Box::new(source),
+                }
+            })?;
 
         let nested = raw
             .samples
@@ -976,6 +982,39 @@ mod tests {
         let error = load("template_path: [unclosed").expect_err("yaml is malformed");
 
         assert!(matches!(error, ConfigError::Parse { .. }), "got {error:?}");
+    }
+
+    #[test]
+    fn a_parse_error_says_where_it_is_without_quoting_the_file() {
+        // The line at fault may hold the cookie, or sit next to the one that does.
+        for (yaml, line) in [
+            ("KEY: s3cret\neditor: [unclosed", 2),
+            ("KEY: [s3cret]\n", 1),
+            ("KEY:s3cret\n", 1),
+            ("editor: vim\nKEY: s3cret: oops\n", 2),
+        ] {
+            let yaml = yaml.replace("KEY", "cookie");
+            let own = load(&yaml).expect_err("yaml is malformed");
+            let imported = load_beside(
+                &document("/aoc/{{year}}/day{{day}}", "imports: [private.yaml]\n"),
+                &[("private.yaml", &yaml)],
+            )
+            .expect_err("yaml is malformed");
+
+            for error in [own, imported] {
+                let ConfigError::Parse { source, .. } = &error else {
+                    panic!("got {error:?}");
+                };
+                assert!(
+                    source.to_string().contains(&format!("line {line}")),
+                    "{source}"
+                );
+                assert!(
+                    !format!("{error} {source} {error:?}").contains("s3cret"),
+                    "{error:?}"
+                );
+            }
+        }
     }
 
     #[test]

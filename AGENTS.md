@@ -236,7 +236,8 @@ and the README documents these guarantees to users. Treat them as invariants:
 * The cookie is never printed. `Config`, `Env` and `App` have hand-written `Debug` impls that
   report `has_cookie`/`has_session_cookie`/`has_client` instead of the value; do not derive `Debug`
   on anything that can hold the cookie. The LLM key gets the same treatment (`SamplesConfig`,
-  `Env`, `LiveLlm`).
+  `Env`, `LiveLlm`). A YAML error gives a line and column but never quotes the file
+  (`with_snippet: false` in `config.rs`), because the cookie may be on the lines it would show.
 
 Also note: `LiveClient` is the only module allowed to mention `aoc_api` or `tokio`. It drives a
 current-thread runtime to completion so the rest of the crate stays synchronous. `aoc.rs` owns this
