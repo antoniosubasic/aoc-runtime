@@ -1,8 +1,9 @@
 //! Turning command line arguments into a concrete plan of work.
 //!
 //! Resolution is pure: it takes the parsed arguments, the configuration, a
-//! directory and a clock, and produces one [`Plan`] per requested mode, whose
-//! variants carry exactly what their handler needs. A mode that requires a
+//! directory and a clock, and produces one [`Step`] per requested mode and per
+//! mode the configuration lists after it. A step's [`Plan`] carries exactly
+//! what its handler needs. A mode that requires a
 //! language cannot be constructed without one, so no downstream code has to
 //! re-check.
 
@@ -16,6 +17,18 @@ use crate::{
 };
 use jiff::civil::Date;
 use std::path::{Path, PathBuf};
+
+/// A mode to carry out, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// The mode being carried out.
+    pub mode: Mode,
+    /// The mode whose `after` list in the configuration added this one, or
+    /// `None` if it was asked for on the command line.
+    pub after: Option<Mode>,
+    /// What the mode came to once resolved.
+    pub plan: Plan,
+}
 
 /// A fully resolved unit of work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +93,13 @@ pub enum Plan {
     },
 }
 
-/// Resolves arguments, the working directory and the clock into one [`Plan`]
-/// per requested mode, in the order the modes were given.
+/// Resolves arguments, the working directory and the clock into one [`Step`]
+/// per requested mode, in the order the modes were given, each followed by the
+/// modes [`Config::after`] lists for it.
+///
+/// A listed mode does not bring along a list of its own, so lists cannot loop,
+/// and one that was also requested is left out, so it runs only where it was
+/// asked for.
 ///
 /// Precedence for each value is: explicit argument, then whatever the working
 /// directory reveals through the configured template, then a date-based
@@ -105,7 +123,7 @@ pub fn plan(
     config: &Config,
     cwd: &Path,
     clock: &dyn Clock,
-) -> Result<Vec<Plan>, ResolveError> {
+) -> Result<Vec<Step>, ResolveError> {
     // `--all` and `--yes` are `clean`'s alone. Anywhere else they would quietly
     // do nothing, and `aoc run --all` reads like a promise to run every day.
     if !cli.modes.contains(&Mode::Clean) {
@@ -143,62 +161,80 @@ pub fn plan(
     // the pairing is checked where it is used rather than for every mode.
     let puzzle = || Puzzle::new(year, day).ok_or(ResolveError::DayOutOfRange { year, day });
 
-    cli.modes
-        .iter()
-        .map(|&mode| {
-            let with_project = || -> Result<Project, ResolveError> {
-                let language = language.ok_or(ResolveError::LanguageRequired { mode })?;
+    let plan_for = |mode: Mode| -> Result<Plan, ResolveError> {
+        let with_project = || -> Result<Project, ResolveError> {
+            let language = language.ok_or(ResolveError::LanguageRequired { mode })?;
 
-                Ok(Project {
-                    puzzle: puzzle()?,
+            Ok(Project {
+                puzzle: puzzle()?,
+                language,
+                path: config.template.render(Params {
+                    year,
+                    day,
                     language,
-                    path: config.template.render(Params {
-                        year,
-                        day,
-                        language,
-                    }),
-                })
-            };
-
-            Ok(match mode {
-                Mode::Clean => Plan::Clean { all: cli.all },
-                Mode::Url => Plan::Url { puzzle: puzzle()? },
-                Mode::Open => Plan::Open { puzzle: puzzle()? },
-                Mode::Run => {
-                    let project = with_project()?;
-                    Plan::Run {
-                        puzzle: project.puzzle,
-                        language: project.language,
-                        project: project.path,
-                        submit: !cli.no_submit,
-                    }
-                }
-                Mode::Init => {
-                    let project = with_project()?;
-                    Plan::Init {
-                        puzzle: project.puzzle,
-                        language: project.language,
-                        project: project.path,
-                    }
-                }
-                Mode::Samples => {
-                    let project = with_project()?;
-                    Plan::Samples {
-                        puzzle: project.puzzle,
-                        language: project.language,
-                        project: project.path,
-                        refresh: cli.refresh,
-                    }
-                }
-                Mode::Path => Plan::Path {
-                    project: with_project()?.path,
-                },
-                Mode::Code => Plan::Code {
-                    project: with_project()?.path,
-                },
+                }),
             })
+        };
+
+        Ok(match mode {
+            Mode::Clean => Plan::Clean { all: cli.all },
+            Mode::Url => Plan::Url { puzzle: puzzle()? },
+            Mode::Open => Plan::Open { puzzle: puzzle()? },
+            Mode::Run => {
+                let project = with_project()?;
+                Plan::Run {
+                    puzzle: project.puzzle,
+                    language: project.language,
+                    project: project.path,
+                    submit: !cli.no_submit,
+                }
+            }
+            Mode::Init => {
+                let project = with_project()?;
+                Plan::Init {
+                    puzzle: project.puzzle,
+                    language: project.language,
+                    project: project.path,
+                }
+            }
+            Mode::Samples => {
+                let project = with_project()?;
+                Plan::Samples {
+                    puzzle: project.puzzle,
+                    language: project.language,
+                    project: project.path,
+                    refresh: cli.refresh,
+                }
+            }
+            Mode::Path => Plan::Path {
+                project: with_project()?.path,
+            },
+            Mode::Code => Plan::Code {
+                project: with_project()?.path,
+            },
         })
-        .collect()
+    };
+
+    let mut steps = Vec::new();
+    for &mode in &cli.modes {
+        steps.push(Step {
+            mode,
+            after: None,
+            plan: plan_for(mode)?,
+        });
+
+        for &listed in config.after.get(&mode).into_iter().flatten() {
+            if !cli.modes.contains(&listed) {
+                steps.push(Step {
+                    mode: listed,
+                    after: Some(mode),
+                    plan: plan_for(listed)?,
+                });
+            }
+        }
+    }
+
+    Ok(steps)
 }
 
 /// A project directory together with the puzzle and language it was rendered
@@ -309,10 +345,9 @@ mod tests {
         }
     }
 
-    fn config() -> Config {
-        let (config, _) =
-            Config::from_yaml(&format!("template_path: \"{DRIVE}{TEMPLATE}\""), &env("/"))
-                .expect("config should load");
+    fn config(rest: &str) -> Config {
+        let yaml = format!("template_path: \"{DRIVE}{TEMPLATE}\"\n{rest}");
+        let (config, _) = Config::from_yaml(&yaml, &env("/")).expect("config should load");
         config
     }
 
@@ -331,7 +366,24 @@ mod tests {
     }
 
     fn resolve_all(args: &[&str], cwd: &str, today: Date) -> Result<Vec<Plan>, ResolveError> {
-        plan(&cli(args), &config(), &rooted(cwd), &FixedClock(today))
+        plan(&cli(args), &config(""), &rooted(cwd), &FixedClock(today))
+            .map(|steps| steps.into_iter().map(|step| step.plan).collect())
+    }
+
+    /// Resolves with the given `after` lists, from a project's own directory
+    /// unless `cwd` says otherwise.
+    fn resolve_after(after: &str, args: &[&str], cwd: &str) -> Result<Vec<Step>, ResolveError> {
+        plan(
+            &cli(args),
+            &config(after),
+            &rooted(cwd),
+            &FixedClock(date(2024, 12, 7)),
+        )
+    }
+
+    /// Each step's mode, and the mode it was listed after.
+    fn order(steps: &[Step]) -> Vec<(Mode, Option<Mode>)> {
+        steps.iter().map(|step| (step.mode, step.after)).collect()
     }
 
     fn resolve_one(args: &[&str], cwd: &str, today: Date) -> Result<Plan, ResolveError> {
@@ -661,6 +713,104 @@ mod tests {
                 ]
             ),
             "{plans:?}"
+        );
+    }
+
+    #[test]
+    fn listed_modes_follow_the_mode_they_are_listed_after() {
+        let steps = resolve_after(
+            "after:\n  init: [open, code, samples]\n",
+            &["init", "path"],
+            "/root/2024/day07/rust",
+        )
+        .expect("steps should resolve");
+
+        assert_eq!(
+            order(&steps),
+            [
+                (Mode::Init, None),
+                (Mode::Open, Some(Mode::Init)),
+                (Mode::Code, Some(Mode::Init)),
+                (Mode::Samples, Some(Mode::Init)),
+                (Mode::Path, None),
+            ]
+        );
+        assert_eq!(
+            project_of(&steps[2].plan),
+            Some(rooted("/root/2024/day07/rust").as_path()),
+            "a listed mode works on the same project"
+        );
+    }
+
+    #[test]
+    fn a_listed_mode_that_was_also_asked_for_is_left_out() {
+        let steps = resolve_after(
+            "after:\n  init: [open, code]\n",
+            &["init", "code"],
+            "/root/2024/day07/rust",
+        )
+        .expect("steps should resolve");
+
+        assert_eq!(
+            order(&steps),
+            [
+                (Mode::Init, None),
+                (Mode::Open, Some(Mode::Init)),
+                (Mode::Code, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_listed_mode_does_not_bring_its_own_list() {
+        let steps = resolve_after(
+            "after:\n  open: [code]\n  code: [open]\n",
+            &["open"],
+            "/root/2024/day07/rust",
+        )
+        .expect("steps should resolve");
+
+        assert_eq!(
+            order(&steps),
+            [(Mode::Open, None), (Mode::Code, Some(Mode::Open))]
+        );
+    }
+
+    #[test]
+    fn a_listed_mode_without_a_language_fails_before_any_step_is_made() {
+        let error = resolve_after("after:\n  open: [code]\n", &["open"], "/elsewhere")
+            .expect_err("code needs a language");
+
+        assert!(
+            matches!(error, ResolveError::LanguageRequired { mode: Mode::Code }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn no_submit_covers_a_listed_run() {
+        let steps = resolve_after(
+            "after:\n  init: [run]\n",
+            &["init", "--no-submit"],
+            "/root/2024/day07/rust",
+        )
+        .expect("steps should resolve");
+
+        assert!(matches!(steps[1].plan, Plan::Run { submit: false, .. }));
+    }
+
+    #[test]
+    fn listing_a_mode_does_not_make_its_flags_available() {
+        let error = resolve_after(
+            "after:\n  run: [samples]\n",
+            &["run", "--refresh"],
+            "/root/2024/day07/rust",
+        )
+        .expect_err("samples was not asked for");
+
+        assert!(
+            matches!(error, ResolveError::ModeOnlyFlag { .. }),
+            "{error:?}"
         );
     }
 

@@ -38,7 +38,7 @@ fn run(cli: &Cli) -> Result<(), Error> {
         reporter.warn(warning);
     }
 
-    let plans = resolve::plan(cli, &config, &env.cwd, &SystemClock)?;
+    let steps = resolve::plan(cli, &config, &env.cwd, &SystemClock)?;
 
     let client = config
         .cookie
@@ -71,5 +71,5 @@ fn run(cli: &Cli) -> Result<(), Error> {
         confirm: &mut confirm,
     };
 
-    app.execute_all(plans)
+    app.execute_all(steps)
 }

@@ -4,10 +4,11 @@
 //! template_path: "~/projects/aoc/{{year}}/day{{pad day}}/{{language}}"
 //! cookie: "<advent of code session cookie>"
 //! editor: "code"
+//! after:
+//!   init: [open, code, samples]
 //! samples:
 //!   endpoint: "http://localhost:11434/v1"
 //!   model: "qwen2.5-coder:14b"
-//!   on_init: false
 //!   parameters: auto
 //!   modified: keep
 //!   attach_input: true
@@ -22,7 +23,7 @@
 //! dotfiles. The key for the samples endpoint works the same way, through
 //! [`LLM_KEY_FILE_NAME`] or `$AOC_LLM_KEY`, and never lives in the file.
 
-use crate::{env::Env, template::Template};
+use crate::{cli::Mode, env::Env, template::Template};
 use serde::{Deserialize, de::IgnoredAny};
 use std::{
     collections::BTreeMap,
@@ -52,6 +53,9 @@ pub struct Config {
     pub editor: String,
     /// The directory the configuration was loaded from.
     pub config_dir: PathBuf,
+    /// The modes to run, in order, once the mode they are listed under has
+    /// succeeded.
+    pub after: BTreeMap<Mode, Vec<Mode>>,
     /// How `aoc samples` reaches its LLM and what it keeps.
     pub samples: SamplesConfig,
 }
@@ -91,8 +95,6 @@ pub struct SamplesConfig {
     pub model: Option<String>,
     /// The endpoint's API key, if it needs one.
     pub key: Option<String>,
-    /// Whether `aoc init` runs `aoc samples` once it has scaffolded a project.
-    pub on_init: bool,
     /// How samples with parameters of their own are treated.
     pub parameters: Parameters,
     /// What happens to a sample that does not appear in the puzzle as it is.
@@ -108,7 +110,6 @@ impl Default for SamplesConfig {
             endpoint: None,
             model: None,
             key: None,
-            on_init: false,
             parameters: Parameters::default(),
             modified: Modified::default(),
             attach_input: true,
@@ -124,7 +125,6 @@ impl std::fmt::Debug for SamplesConfig {
             .field("endpoint", &self.endpoint)
             .field("model", &self.model)
             .field("has_key", &self.key.is_some())
-            .field("on_init", &self.on_init)
             .field("parameters", &self.parameters)
             .field("modified", &self.modified)
             .field("attach_input", &self.attach_input)
@@ -142,6 +142,7 @@ impl std::fmt::Debug for Config {
             .field("has_cookie", &self.cookie.is_some())
             .field("editor", &self.editor)
             .field("config_dir", &self.config_dir)
+            .field("after", &self.after)
             .field("samples", &self.samples)
             .finish()
     }
@@ -158,6 +159,8 @@ struct RawConfig {
     #[serde(default)]
     editor: Option<String>,
     #[serde(default)]
+    after: Option<BTreeMap<Mode, Vec<Mode>>>,
+    #[serde(default)]
     samples: Option<RawSamples>,
     // Only the keys are wanted, to warn about them; `IgnoredAny` skips each value.
     #[allow(clippy::zero_sized_map_values)]
@@ -171,8 +174,6 @@ struct RawSamples {
     endpoint: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
-    on_init: Option<bool>,
     #[serde(default)]
     parameters: Option<Parameters>,
     #[serde(default)]
@@ -276,6 +277,7 @@ impl Config {
                 cookie,
                 editor: trimmed(raw.editor).unwrap_or_else(|| DEFAULT_EDITOR.to_owned()),
                 config_dir: env.config_dir.clone(),
+                after: raw.after.unwrap_or_default(),
                 samples: samples_config(raw.samples, env),
             },
             warnings,
@@ -310,7 +312,6 @@ fn samples_config(raw: Option<RawSamples>, env: &Env) -> SamplesConfig {
         endpoint: trimmed(raw.endpoint).map(|endpoint| endpoint.trim_end_matches('/').to_owned()),
         model: trimmed(raw.model),
         key,
-        on_init: raw.on_init.unwrap_or(defaults.on_init),
         parameters: raw.parameters.unwrap_or(defaults.parameters),
         modified: raw.modified.unwrap_or(defaults.modified),
         attach_input: raw.attach_input.unwrap_or(defaults.attach_input),
@@ -418,6 +419,7 @@ mod tests {
     use crate::{
         env::CONFIG_FILE_NAME, language::Language, puzzle::Day, puzzle::Year, template::Params,
     };
+    use clap::ValueEnum as _;
 
     /// The drive the paths in these tests sit on. A path that merely starts
     /// with a separator is drive-relative on Windows, and a template that is
@@ -666,13 +668,67 @@ mod tests {
     }
 
     #[test]
+    fn nothing_runs_after_a_mode_by_default() {
+        for rest in ["", "after:\n"] {
+            let (config, warnings) =
+                load(&document("/aoc/{{year}}/day{{day}}", rest)).expect("config should load");
+
+            assert!(config.after.is_empty(), "{rest:?}: {:?}", config.after);
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn modes_listed_after_another_keep_their_order() {
+        let (config, warnings) = load(&document(
+            "/aoc/{{year}}/day{{day}}",
+            "after:\n  init: [open, code, samples]\n  run:\n    - samples\n",
+        ))
+        .expect("config should load");
+
+        assert_eq!(
+            config.after,
+            BTreeMap::from([
+                (Mode::Init, vec![Mode::Open, Mode::Code, Mode::Samples]),
+                (Mode::Run, vec![Mode::Samples]),
+            ])
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn every_mode_goes_by_its_command_line_name_under_after() {
+        for &mode in Mode::value_variants() {
+            let (config, _) = load(&document(
+                "/aoc/{{year}}/day{{day}}",
+                &format!("after:\n  {mode}: [{mode}]\n"),
+            ))
+            .expect("config should load");
+
+            assert_eq!(config.after, BTreeMap::from([(mode, vec![mode])]));
+        }
+    }
+
+    #[test]
+    fn an_unknown_mode_under_after_is_an_error_naming_it() {
+        for rest in ["after:\n  innit: [open]\n", "after:\n  init: [innit]\n"] {
+            let error = load(&document("/aoc/{{year}}/day{{day}}", rest))
+                .expect_err("there is no such mode");
+
+            let ConfigError::Parse { source, .. } = &error else {
+                panic!("got {error:?}");
+            };
+            assert!(source.to_string().contains("innit"), "{source}");
+        }
+    }
+
+    #[test]
     fn samples_are_off_and_send_the_input_excerpt_by_default() {
         let (config, warnings) =
             load(&document("/aoc/{{year}}/day{{day}}", "")).expect("config should load");
 
         assert_eq!(config.samples, SamplesConfig::default());
         assert_eq!(config.samples.endpoint, None);
-        assert!(!config.samples.on_init);
         assert_eq!(config.samples.parameters, Parameters::Auto);
         assert_eq!(config.samples.modified, Modified::Keep);
         assert!(config.samples.attach_input);
@@ -684,7 +740,7 @@ mod tests {
         let (config, warnings) = load(&document(
             "/aoc/{{year}}/day{{day}}",
             "samples:\n  endpoint: \"http://localhost:11434/v1/\"\n  model: small\n  \
-             on_init: true\n  parameters: skip\n  modified: drop\n  attach_input: false\n",
+             parameters: skip\n  modified: drop\n  attach_input: false\n",
         ))
         .expect("config should load");
 
@@ -694,7 +750,6 @@ mod tests {
                 endpoint: Some("http://localhost:11434/v1".to_owned()),
                 model: Some("small".to_owned()),
                 key: None,
-                on_init: true,
                 parameters: Parameters::Skip,
                 modified: Modified::Drop,
                 attach_input: false,

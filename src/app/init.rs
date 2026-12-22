@@ -27,15 +27,6 @@ impl App<'_> {
         match self.scaffold(language, project) {
             Ok(()) => {
                 self.ensure_input(puzzle, project);
-                if self.config.samples.on_init {
-                    // The project is there and usable either way, so a
-                    // sample that could not be written is not worth undoing
-                    // it for.
-                    if let Err(error) = self.samples(puzzle, language, project, false) {
-                        self.reporter
-                            .warn(&format!("could not write sample tests: {error}"));
-                    }
-                }
                 Ok(())
             }
             Err(error) => {

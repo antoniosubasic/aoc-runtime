@@ -31,7 +31,7 @@ the MSRV declared as `rust-version` in `Cargo.toml` (1.89) — avoid APIs newer 
 One pass, no hidden state:
 
 ```
-Cli (clap)  ──►  Env::capture  ──►  Config::load  ──►  resolve::plan  ──►  Vec<Plan>  ──►  App::execute_all
+Cli (clap)  ──►  Env::capture  ──►  Config::load  ──►  resolve::plan  ──►  Vec<Step>  ──►  App::execute_all
 src/cli.rs      src/env.rs          src/config.rs      src/resolve.rs            src/app{,/init,/run}.rs
 ```
 
@@ -39,8 +39,10 @@ src/cli.rs      src/env.rs          src/config.rs      src/resolve.rs           
   or config.
 * **`env.rs`** is the *only* place the library reads process environment variables or the current
   directory. `Clock` is the only source of today's date.
-* **`resolve.rs`** is pure: `(Cli, Config, cwd, Clock) -> Vec<Plan>`, one plan per mode on the
-  command line, in the order given. Precedence for year/day/language is explicit argument →
+* **`resolve.rs`** is pure: `(Cli, Config, cwd, Clock) -> Vec<Step>`, one step per mode on the
+  command line, in the order given, each followed by the modes `Config::after` lists for it. A
+  listed mode never brings its own list, so lists cannot loop, and is left out if it was also typed.
+  `Step::after` records which list added a step. Precedence for year/day/language is explicit argument →
   recovered from the cwd via the template → date-based default, and the puzzle and project path are
   shared by every mode that names one. Each `Plan` variant carries exactly what its handler needs,
   so a mode that requires a language cannot be constructed without one and no downstream code
@@ -50,8 +52,9 @@ src/cli.rs      src/env.rs          src/config.rs      src/resolve.rs           
   name a puzzle, and `--all`/`--yes` are refused unless `clean` is among the modes rather than
   being ignored.
 * **`app.rs`** holds every injected dependency (`CommandRunner`, `AocClient`, `AnswerCache`,
-  `InputStore`, `Llm`, `SampleStore`, `Reporter`, `Confirm`). `App::execute_all` walks the plans
-  in order and stops at the first failure; `execute` dispatches one of them on `Plan`.
+  `InputStore`, `Llm`, `SampleStore`, `Reporter`, `Confirm`). `App::execute_all` walks the steps
+  in order and stops when a typed one fails; a failing step from an `after` list is only a warning.
+  `execute` dispatches one of them on `Plan`.
   `app/run.rs`, `app/init.rs`, `app/clean.rs` and `app/samples.rs` are the real handlers.
 
 ### Everything external sits behind a trait
@@ -165,7 +168,9 @@ answer protocol's: a test compares its own part's line only. `App::fit_solution`
 only when `rust::solve_in` finds no fitting `solve` or `fitted` is out of date; otherwise the tool
 just adds the `#[cfg(test)] mod samples;` line. It decides from the file as well as the record,
 because a project can be deleted and created anew. `rust::edited` refuses a reply whose `solve` the
-tests could not call, before anything is written. A `solve` of the author's own (`Solve::Own`) is
+tests could not call, before anything is written, and `fit_solution` refuses to write over a
+`main.rs` that was saved while the LLM was working: with `after: init: [code, samples]` the editor is
+already open by then. A `solve` of the author's own (`Solve::Own`) is
 renamed only if they agree, and they are asked before any request is made. Only Rust has a
 generator so far;
 `SamplesError::Unsupported` refuses the rest before any request is made.
@@ -208,7 +213,7 @@ and the README documents these guarantees to users. Treat them as invariants:
   place the tool hands puzzle data to a third party. It reads from `InputStore` only; it must never
   trigger a download, and the session cookie never goes to that endpoint.
 * With no session cookie there is no client at all — a run provably cannot make a request.
-* `aoc open` hands the puzzle URL to the OS link handler (`open::that`) and makes no request of
+* `aoc open` hands the puzzle URL to the OS link handler (`open::that_detached`) and makes no request of
   its own, so it needs no throttle and does not widen the rule above. Keep it that way: it is the
   user's browser visiting the site, not the tool.
 * `aoc clean` never removes `throttle::LAST_REQUEST_FILE`. The stamp sits at the root of the state

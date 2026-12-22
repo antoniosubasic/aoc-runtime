@@ -87,6 +87,16 @@ pub enum SamplesError {
         signature: String,
     },
 
+    /// The solution was edited while the LLM was rewriting an earlier version.
+    #[error(
+        "{path} changed while the LLM was rewriting it, so your version was kept\n\n\
+         run `aoc samples` again to adapt it"
+    )]
+    Edited {
+        /// The solution.
+        path: PathBuf,
+    },
+
     /// The LLM could not be asked, or did not answer usefully.
     #[error(transparent)]
     Llm(#[from] LlmError),

@@ -1,7 +1,7 @@
 //! The engine behind the `aoc` command line tool.
 //!
 //! The binary is a thin shell around this library: it parses arguments, loads
-//! configuration and hands the [`resolve::Plan`]s to [`app::App`], which
+//! configuration and hands the [`resolve::Step`]s to [`app::App`], which
 //! carries them out in order. Everything that
 //! touches the outside world - the clock, child processes, the Advent of Code
 //! API, the samples LLM and the terminal - sits behind a trait, so the interesting logic is
@@ -19,7 +19,7 @@
 //! let cli = Cli::parse();
 //! let env = Env::capture(cli.config.as_deref())?;
 //! let (config, _warnings) = Config::load(&env)?;
-//! let plans = resolve::plan(&cli, &config, &env.cwd, &SystemClock)?;
+//! let steps = resolve::plan(&cli, &config, &env.cwd, &SystemClock)?;
 //! let cache = FileCache::new(&env.state_dir);
 //! let inputs = InputStore::new(&env.state_dir);
 //! let builds = BuildStore::new(&env.state_dir);
@@ -37,7 +37,7 @@
 //!     reporter: &mut TermReporter,
 //!     confirm: &mut TermConfirm::new(cli.yes),
 //! }
-//! .execute_all(plans)?;
+//! .execute_all(steps)?;
 //! # Ok::<(), aoc_runtime::error::Error>(())
 //! ```
 

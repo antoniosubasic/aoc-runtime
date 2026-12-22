@@ -172,6 +172,11 @@ impl App<'_> {
             .complete(&rust::edit_prompt(&current, &params))
             .map_err(SamplesError::from)?;
         let code = rust::edited(&reply, &params).map_err(SamplesError::from)?;
+        // A model can take minutes, and the author may have saved something in
+        // the meantime that the rewritten code knows nothing about.
+        if read_solution(&main)? != current {
+            return Err(SamplesError::Edited { path: main }.into());
+        }
         fs::write(&main, code).io_context("write adapted solution", &main)?;
 
         set.fitted = params;
@@ -277,7 +282,7 @@ mod tests {
         app::{SAMPLES_DIR_NAME, testing::Harness},
         error::Error,
         language::Language,
-        llm::fake::FakeLlm,
+        llm::{Llm, LlmError, Prompt, fake::FakeLlm},
         puzzle::{Day, Part, Puzzle, Year},
         report::scripted::ScriptedConfirm,
         resolve::Plan,
@@ -760,7 +765,7 @@ mod tests {
         client.push_page(&unsolved());
         let llm = FakeLlm::new();
         llm.push(EXTRACTED_ONE)
-            .push_error(crate::llm::LlmError::Transport("offline".to_owned()));
+            .push_error(LlmError::Transport("offline".to_owned()));
         let (mut harness, project) = scaffolded(root.path(), client, llm);
 
         let error = samples(&mut harness, &project, false).expect_err("the edit failed");
@@ -769,60 +774,60 @@ mod tests {
         assert_eq!(main_rs(&project), "fn main() {}\n");
     }
 
-    #[test]
-    fn init_writes_sample_tests_when_on_init_is_set() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let client = FakeClient::new();
-        client.push_page(&unsolved());
-        let llm = FakeLlm::new();
-        llm.push(EXTRACTED_ONE).push(EDITED);
-        let mut harness = Harness::new(root.path()).with_client(client).with_llm(llm);
-        harness.config.samples.on_init = true;
-        let project = root.path().join("2024").join("day01").join("rust");
-        // `cargo init` is faked, so the file it would create is written by
-        // the base file instead.
-        let base = Language::Rust.base_file(&harness.config.config_dir);
-        fs::create_dir_all(base.parent().expect("base dir")).expect("create base dir");
-        fs::write(&base, "fn main() {}\n").expect("write base");
+    /// An LLM slow enough for the author to save the solution before every
+    /// reply.
+    struct SlowLlm {
+        replies: FakeLlm,
+        main: PathBuf,
+    }
 
-        harness
-            .app()
-            .execute(Plan::Init {
-                puzzle: puzzle(),
-                language: Language::Rust,
-                project: project.clone(),
-            })
-            .expect("init should succeed");
-
-        assert!(project.join("src").join("samples.rs").is_file());
-        assert_eq!(page_requests(&harness), 1);
+    impl Llm for SlowLlm {
+        fn complete(&self, prompt: &Prompt) -> Result<String, LlmError> {
+            let code = fs::read_to_string(&self.main).expect("main");
+            fs::write(&self.main, code + "// typed meanwhile\n").expect("save main");
+            self.replies.complete(prompt)
+        }
     }
 
     #[test]
-    fn init_without_an_llm_warns_instead_of_failing() {
+    fn an_edit_saved_while_the_llm_is_working_is_kept() {
         let root = tempfile::tempdir().expect("temp dir");
-        let mut harness = Harness::new(root.path());
-        harness.config.samples.on_init = true;
-        let project = root.path().join("2024").join("day01").join("python");
+        let client = FakeClient::new();
+        client.push_page(&unsolved());
+        let (mut harness, project) = scaffolded(root.path(), client, FakeLlm::new());
+        let llm = SlowLlm {
+            replies: FakeLlm::new(),
+            main: project.join("src").join("main.rs"),
+        };
+        llm.replies.push(EXTRACTED_ONE).push(EDITED);
 
-        harness
-            .app()
-            .execute(Plan::Init {
+        let mut app = harness.app();
+        app.llm = Some(&llm);
+        let error = app
+            .execute(Plan::Samples {
                 puzzle: puzzle(),
-                language: Language::Python,
+                language: Language::Rust,
                 project: project.clone(),
+                refresh: false,
             })
-            .expect("init itself succeeds");
+            .expect_err("the reply is out of date");
 
-        assert!(project.join("main.py").is_file());
         assert!(
-            harness
-                .reporter
-                .warnings()
-                .iter()
-                .any(|warning| warning.starts_with("could not write sample tests")),
-            "{:?}",
-            harness.reporter.warnings()
+            matches!(error, Error::Samples(SamplesError::Edited { .. })),
+            "{error}"
         );
+        assert_eq!(
+            main_rs(&project),
+            "fn main() {}\n// typed meanwhile\n// typed meanwhile\n"
+        );
+
+        // The samples themselves were kept, so a rerun only has to adapt the
+        // solution.
+        harness.llm.as_ref().expect("an llm").push(EDITED);
+        samples(&mut harness, &project, false).expect("the rerun should succeed");
+
+        assert_eq!(main_rs(&project), format!("{SOLVE}{DECLARATION}"));
+        assert_eq!(page_requests(&harness), 1);
+        assert_eq!(prompts(&harness).len(), 1);
     }
 }

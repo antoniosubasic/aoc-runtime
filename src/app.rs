@@ -1,7 +1,8 @@
-//! Executing resolved [`Plan`]s.
+//! Executing resolved [`Step`]s.
 //!
-//! Plans are carried out one after another in the order they were resolved,
-//! stopping at the first failure; nothing is passed from one to the next.
+//! Steps are carried out one after another in the order they were resolved,
+//! stopping when one asked for on the command line fails; nothing is passed
+//! from one to the next.
 //! Every outside dependency is injected, so each handler can be driven end to
 //! end in a test with a fake runner, a fake client and a temporary directory.
 
@@ -19,7 +20,7 @@ use crate::{
     process::{CommandRunner, CommandSpec},
     puzzle::Puzzle,
     report::{Confirm, Reporter},
-    resolve::Plan,
+    resolve::{Plan, Step},
     samples::store::SampleStore,
 };
 use std::path::Path;
@@ -70,15 +71,24 @@ impl std::fmt::Debug for App<'_> {
 }
 
 impl App<'_> {
-    /// Carries out plans in order, stopping at the first failure.
+    /// Carries out steps in order.
+    ///
+    /// A step the configuration listed after another mode is an extra: what
+    /// was asked for is already done by then, so its failure is a warning and
+    /// the steps after it still run.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] from the first plan that could not be completed; the
-    /// plans after it are not attempted.
-    pub fn execute_all(&mut self, plans: Vec<Plan>) -> Result<(), Error> {
-        for plan in plans {
-            self.execute(plan)?;
+    /// Returns [`Error`] from the first step asked for on the command line
+    /// that could not be completed; the steps after it are not attempted.
+    pub fn execute_all(&mut self, steps: Vec<Step>) -> Result<(), Error> {
+        for Step { mode, after, plan } in steps {
+            match (self.execute(plan), after) {
+                (Err(error), Some(after)) => self.reporter.warn(&format!(
+                    "`{mode}`, listed under `after.{after}`, failed: {error}"
+                )),
+                (result, _) => result?,
+            }
         }
 
         Ok(())
@@ -183,9 +193,11 @@ impl App<'_> {
 /// Hands a URL to whatever the system has registered for links.
 ///
 /// This is the user's own browser visiting the site, not a request the tool
-/// makes, so it needs no throttling and reports nothing on success.
+/// makes, so it needs no throttling and reports nothing on success. Detached,
+/// because some launchers only return once the browser is closed, which would
+/// hold up every mode after this one.
 fn open_in_browser(url: &str) -> Result<(), Error> {
-    open::that(url).map_err(|source| Error::Browser {
+    open::that_detached(url).map_err(|source| Error::Browser {
         url: url.to_owned(),
         source,
     })
@@ -306,6 +318,7 @@ pub(crate) mod testing {
 mod tests {
     use super::{testing::Harness, *};
     use crate::{
+        cli::Mode,
         puzzle::{Day, Year},
         report::Event,
     };
@@ -317,6 +330,23 @@ mod tests {
             Day::new(7).expect("valid day"),
         )
         .expect("2024 has a day 7")
+    }
+
+    /// A step asked for on the command line.
+    fn asked(mode: Mode, plan: Plan) -> Step {
+        Step {
+            mode,
+            after: None,
+            plan,
+        }
+    }
+
+    /// A step the configuration listed after `init`.
+    fn listed(mode: Mode, plan: Plan) -> Step {
+        Step {
+            after: Some(Mode::Init),
+            ..asked(mode, plan)
+        }
     }
 
     #[test]
@@ -357,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_all_carries_out_plans_in_order() {
+    fn execute_all_carries_out_steps_in_order() {
         let root = tempfile::tempdir().expect("temp dir");
         let mut harness = Harness::new(root.path());
         let project = root.path().join("2024").join("day07").join("rust");
@@ -365,12 +395,15 @@ mod tests {
         harness
             .app()
             .execute_all(vec![
-                Plan::Path {
-                    project: project.clone(),
-                },
-                Plan::Url { puzzle: puzzle() },
+                asked(
+                    Mode::Path,
+                    Plan::Path {
+                        project: project.clone(),
+                    },
+                ),
+                asked(Mode::Url, Plan::Url { puzzle: puzzle() }),
             ])
-            .expect("both plans should succeed");
+            .expect("both steps should succeed");
 
         assert_eq!(
             harness.reporter.events,
@@ -390,17 +423,57 @@ mod tests {
         let error = harness
             .app()
             .execute_all(vec![
-                Plan::Code {
-                    project: project.clone(),
-                },
-                Plan::Path { project },
+                asked(
+                    Mode::Code,
+                    Plan::Code {
+                        project: project.clone(),
+                    },
+                ),
+                listed(Mode::Path, Plan::Path { project }),
             ])
             .expect_err("the project does not exist");
 
         assert!(matches!(error, Error::ProjectMissing { .. }), "{error:?}");
         assert!(
             harness.reporter.events.is_empty(),
-            "the plan after a failure must not run"
+            "the step after a failure must not run"
+        );
+    }
+
+    #[test]
+    fn a_listed_step_that_fails_is_a_warning_and_the_rest_still_run() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut harness = Harness::new(root.path());
+        let project = root.path().join("2024").join("day07").join("rust");
+
+        harness
+            .app()
+            .execute_all(vec![
+                asked(Mode::Url, Plan::Url { puzzle: puzzle() }),
+                listed(
+                    Mode::Code,
+                    Plan::Code {
+                        project: project.clone(),
+                    },
+                ),
+                listed(
+                    Mode::Path,
+                    Plan::Path {
+                        project: project.clone(),
+                    },
+                ),
+            ])
+            .expect("only what was asked for decides the outcome");
+
+        let warnings = harness.reporter.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("`code`, listed under `after.init`, failed: project does not"),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            harness.reporter.events.last(),
+            Some(&Event::Data(project.to_string_lossy().into_owned()))
         );
     }
 
