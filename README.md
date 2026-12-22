@@ -223,17 +223,44 @@ yourself.
 4. writes the inputs to `$XDG_STATE_HOME/aoc/samples/<year>-<day>/` and links
    them as `samples/` beside `input.txt`, then generates `src/samples.rs` with
    one `#[test]` per example;
-5. has the model fit `src/main.rs` to those tests: a `part1` and a `part2`
-   function, each taking `input: &str` plus any parameters the examples need,
-   called from `main`. A part with no code yet gets a `todo!()` stub.
+5. has the model move the code in `src/main.rs` into the one function those
+   tests call, `solve`, unless it is there already.
 
-Turning the feature on means agreeing to let the model edit `src/main.rs`; it
-does so only when the set of functions the tests call changes. Run it again
-after solving part one to add part two's tests — part one's are left as they
-are — and run the tests with `cargo test`. It knows part one is solved from the
-answer `aoc run` recorded; if you submitted on the website instead, one `aoc
-run` records it. `--refresh` re-reads the stored page
-for every part, which costs model calls but no request to the site.
+`solve` takes the input, plus any parameters the examples need, and returns
+what `main` prints: a line per part, part one first. A test looks only at its
+own part's line, so part one's keep passing while part two is still missing.
+
+```rust
+use std::fs;
+
+fn solve(input: &str) -> String {
+    todo!()
+}
+
+fn main() {
+    let input = fs::read_to_string("../input.txt").unwrap();
+    println!("{}", solve(&input));
+}
+```
+
+Save this as your [base file](#base-files) and new projects start out with
+`solve`. The model then edits `src/main.rs` only when an example needs a
+parameter; otherwise `aoc samples` just adds the line that declares the tests.
+
+Turning the feature on means agreeing to that edit. The model is told to change
+nothing but what `solve` needs, and a reply without a `solve` the tests can call
+is refused, leaving the file as it was. If `src/main.rs` has a `solve` of your
+own with another signature, `aoc samples` shows it and asks before it lets the
+model rename it; with no terminal to ask on it stops instead.
+
+Every test runs all of `solve`, so an example meant for part two must not make
+part one's code panic.
+
+Run it again after solving part one to add part two's tests — part one's are
+left as they are — and run the tests with `cargo test`. It knows part one is
+solved from the answer `aoc run` recorded; if you submitted on the website
+instead, one `aoc run` records it. `--refresh` re-reads the stored page for
+every part, which costs model calls but no request to the site.
 
 `aoc samples` never overwrites what it did not write: if the day already has a
 `samples` of your own, or `src/samples.rs` is a module you wrote, it stops before

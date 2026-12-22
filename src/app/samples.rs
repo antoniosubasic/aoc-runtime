@@ -15,7 +15,11 @@ use crate::{
     language::Language,
     llm::Llm,
     puzzle::{Part, Puzzle},
-    samples::{self, Checked, SamplesError, rust, store::SampleStore},
+    samples::{
+        self, Checked, SampleSet, SamplesError,
+        rust::{self, Solve},
+        store::SampleStore,
+    },
 };
 use std::{fs, io, path::Path};
 
@@ -51,6 +55,11 @@ impl App<'_> {
         if fs::read_to_string(&tests).is_ok_and(|text| !rust::is_generated(&text)) {
             return Err(SamplesError::Occupied { path: tests }.into());
         }
+        if !self.may_have_solve(&rust::main_file(project))? {
+            self.reporter
+                .info("left src/main.rs and its own `solve` as they are");
+            return Ok(());
+        }
 
         let page = self.page(puzzle, refresh)?;
         let articles = live::articles(&page);
@@ -79,7 +88,8 @@ impl App<'_> {
             .filter(|_| self.config.samples.attach_input)
             .map(samples::excerpt);
         for part in parts {
-            let candidates = samples::extract(llm, part, &articles, excerpt.as_deref())
+            let known = set.earlier_params(part);
+            let candidates = samples::extract(llm, part, &articles, &known, excerpt.as_deref())
                 .map_err(SamplesError::from)?;
             let kept = self.report_checked(
                 part,
@@ -101,23 +111,73 @@ impl App<'_> {
 
         fs::write(&tests, rust::tests(&set)).io_context("write sample tests", &tests)?;
 
-        // A lone printed line is submitted as part one, so `main` has to
-        // print every part up to the last one tested, tested or not.
-        let last = set.samples.iter().map(|sample| sample.part.number()).max();
-        let signatures: Vec<_> = set
-            .signatures()
-            .into_iter()
-            .filter(|signature| last.is_some_and(|last| signature.part.number() <= last))
-            .collect();
+        if set.samples.is_empty() {
+            return Ok(());
+        }
+        self.fit_solution(llm, puzzle, project, &mut set)
+    }
 
-        if set.contract.as_ref() != Some(&signatures) && !signatures.is_empty() {
-            adapt_solution(llm, project, &signatures)?;
-            set.contract = Some(signatures);
-            self.samples.save(puzzle, &set)?;
-            self.reporter
-                .info("adapted src/main.rs to the parts the samples test");
+    /// Whether `main` may be given the `solve` the tests call, which is up to
+    /// the user when a function of their own already has the name.
+    fn may_have_solve(&mut self, main: &Path) -> Result<bool, Error> {
+        let Solve::Own(signature) = rust::solve_in(&read_solution(main)?) else {
+            return Ok(true);
+        };
+
+        let question = format!(
+            "src/main.rs already has a `solve` of its own, which the tests cannot call:\n\n    \
+             {signature}\n\n\
+             let the LLM rename it and add the `solve` the tests need?"
+        );
+        match self.confirm.confirm(&question) {
+            Err(Error::ConfirmationRequired) => Err(SamplesError::OwnSolve {
+                path: main.to_path_buf(),
+                signature,
+            }
+            .into()),
+            answer => answer,
+        }
+    }
+
+    /// Makes sure `src/main.rs` has the `solve` the tests call and declares
+    /// them, asking the LLM only if there is no such `solve` yet.
+    fn fit_solution(
+        &mut self,
+        llm: &dyn Llm,
+        puzzle: Puzzle,
+        project: &Path,
+        set: &mut SampleSet,
+    ) -> Result<(), Error> {
+        let main = rust::main_file(project);
+        let current = read_solution(&main)?;
+        let params = set.params();
+
+        // The project may have been created anew since it was last fitted, so
+        // the record alone does not say what its `solve` takes. The author may
+        // have renamed a parameter, so only their number is compared.
+        let fits = set.fitted == params
+            && matches!(rust::solve_in(&current), Solve::Callable(names) if names.len() == params.len());
+
+        if fits {
+            let declared = rust::declared(current.clone());
+            if declared != current {
+                fs::write(&main, declared).io_context("declare sample tests", &main)?;
+                self.reporter
+                    .info("src/main.rs already has a `solve`, so only the tests were declared");
+            }
+            return Ok(());
         }
 
+        let reply = llm
+            .complete(&rust::edit_prompt(&current, &params))
+            .map_err(SamplesError::from)?;
+        let code = rust::edited(&reply, &params).map_err(SamplesError::from)?;
+        fs::write(&main, code).io_context("write adapted solution", &main)?;
+
+        set.fitted = params;
+        self.samples.save(puzzle, set)?;
+        self.reporter
+            .info("adapted src/main.rs: `solve` now returns the answers `main` prints");
         Ok(())
     }
 
@@ -201,25 +261,13 @@ impl App<'_> {
     }
 }
 
-/// Has the LLM fit `src/main.rs` to the functions the tests call.
-fn adapt_solution(
-    llm: &dyn Llm,
-    project: &Path,
-    signatures: &[samples::Signature],
-) -> Result<(), Error> {
-    let main = rust::main_file(project);
-    let current = match fs::read_to_string(&main) {
-        Ok(current) => current,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).io_context("read solution", &main),
-    };
-
-    let reply = llm
-        .complete(&rust::edit_prompt(&current, signatures))
-        .map_err(SamplesError::from)?;
-    let code = rust::edited(&reply).map_err(SamplesError::from)?;
-
-    fs::write(&main, code).io_context("write adapted solution", &main)
+/// The solution's code, empty if there is none yet.
+fn read_solution(main: &Path) -> Result<String, Error> {
+    match fs::read_to_string(main) {
+        Ok(code) => Ok(code),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).io_context("read solution", main),
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +279,7 @@ mod tests {
         language::Language,
         llm::fake::FakeLlm,
         puzzle::{Day, Part, Puzzle, Year},
+        report::scripted::ScriptedConfirm,
         resolve::Plan,
         samples::SamplesError,
     };
@@ -242,11 +291,15 @@ mod tests {
     const PART_TWO: &str = "<article class=\"day-desc\"><h2 id=\"part2\">--- Part Two ---</h2>\
         <p>the similarity score is <code><em>31</em></code>.</p></article>";
 
-    const EXTRACTED_ONE: &str = "{\"samples\": [{\"input\": \"3   4\\n4   3\", \"expected\": \"11\", \
+    const EXTRACTED_ONE: &str = "{\"samples\": [{\"input\": \"3   4\\n4   3\", \"output\": \"11\", \
         \"params\": [], \"note\": null}]}";
-    const EXTRACTED_TWO: &str = "{\"samples\": [{\"input\": \"3   4\\n4   3\", \"expected\": \"31\", \
+    const EXTRACTED_TWO: &str = "{\"samples\": [{\"input\": \"3   4\\n4   3\", \"output\": \"31\", \
         \"params\": [], \"note\": null}]}";
-    const EDITED: &str = "{\"code\": \"fn main() {}\\nfn part1(input: &str) -> u32 { 0 }\\n\"}";
+    const EDITED: &str = "{\"code\": \"fn solve(input: &str) -> String { todo!() }\\n\
+        fn main() { println!(\\\"{}\\\", solve(\\\"\\\")); }\\n\"}";
+    const SOLVE: &str = "fn solve(input: &str) -> String { todo!() }\n\
+        fn main() { println!(\"{}\", solve(\"\")); }\n";
+    const DECLARATION: &str = "\n#[cfg(test)]\nmod samples;\n";
 
     fn puzzle() -> Puzzle {
         Puzzle::new(
@@ -274,6 +327,14 @@ mod tests {
 
         let harness = Harness::new(root).with_client(client).with_llm(llm);
         (harness, project)
+    }
+
+    fn main_rs(project: &std::path::Path) -> String {
+        fs::read_to_string(project.join("src").join("main.rs")).expect("main")
+    }
+
+    fn write_main(project: &std::path::Path, code: &str) {
+        fs::write(project.join("src").join("main.rs"), code).expect("write main");
     }
 
     fn samples(
@@ -351,10 +412,7 @@ mod tests {
             fs::read_to_string(input).expect("sample input"),
             "3   4\n4   3"
         );
-        assert_eq!(
-            fs::read_to_string(project.join("src").join("main.rs")).expect("main"),
-            "fn main() {}\nfn part1(input: &str) -> u32 { 0 }\n\n#[cfg(test)]\nmod samples;\n"
-        );
+        assert_eq!(main_rs(&project), format!("{SOLVE}{DECLARATION}"));
         assert!(
             harness
                 .reporter
@@ -366,7 +424,7 @@ mod tests {
         let prompts = prompts(&harness);
         assert!(prompts[0].starts_with("Extract the examples for part 1."));
         assert!(
-            prompts[1].contains("- part1(input: &str) returning an integer\n"),
+            prompts[1].contains("`fn solve(input: &str) -> String`"),
             "{}",
             prompts[1]
         );
@@ -398,15 +456,12 @@ mod tests {
     }
 
     #[test]
-    fn a_rerun_after_part_one_adds_part_two_and_leaves_part_one_alone() {
+    fn a_rerun_after_part_one_adds_part_two_and_leaves_the_solution_alone() {
         let root = tempfile::tempdir().expect("temp dir");
         let client = FakeClient::new();
         client.push_page(&unsolved()).push_page(&solved_once());
         let llm = FakeLlm::new();
-        llm.push(EXTRACTED_ONE)
-            .push(EDITED)
-            .push(EXTRACTED_TWO)
-            .push(EDITED);
+        llm.push(EXTRACTED_ONE).push(EDITED).push(EXTRACTED_TWO);
         let (mut harness, project) = scaffolded(root.path(), client, llm);
 
         samples(&mut harness, &project, false).expect("first run");
@@ -415,13 +470,9 @@ mod tests {
 
         assert_eq!(page_requests(&harness), 2);
         let prompts = prompts(&harness);
-        assert_eq!(prompts.len(), 4);
+        assert_eq!(prompts.len(), 3, "`solve` answers part two as it is");
         assert!(prompts[2].starts_with("Extract the examples for part 2."));
-        assert!(
-            prompts[3].contains("- part2(input: &str) returning an integer\n"),
-            "{}",
-            prompts[3]
-        );
+        assert_eq!(main_rs(&project), format!("{SOLVE}{DECLARATION}"));
         let tests = fs::read_to_string(project.join("src").join("samples.rs")).expect("tests");
         assert!(tests.contains("fn part1_sample_1()"), "{tests}");
         assert!(tests.contains("fn part2_sample_1()"), "{tests}");
@@ -453,25 +504,155 @@ mod tests {
     }
 
     #[test]
-    fn a_part_two_with_samples_keeps_part_one_in_main_even_without_its_own() {
+    fn a_solution_that_already_has_solve_only_gets_the_tests_declared() {
         let root = tempfile::tempdir().expect("temp dir");
         let client = FakeClient::new();
-        client.push_page(&solved_once());
+        client.push_page(&unsolved());
         let llm = FakeLlm::new();
-        llm.push("{\"samples\": []}")
-            .push(EXTRACTED_TWO)
+        llm.push(EXTRACTED_ONE);
+        let (mut harness, project) = scaffolded(root.path(), client, llm);
+        write_main(&project, SOLVE);
+
+        samples(&mut harness, &project, false).expect("samples should succeed");
+
+        assert_eq!(prompts(&harness).len(), 1, "there is nothing to edit");
+        assert_eq!(main_rs(&project), format!("{SOLVE}{DECLARATION}"));
+        assert!(
+            harness
+                .reporter
+                .infos()
+                .iter()
+                .any(|info| info.contains("already has a `solve`")),
+            "{:?}",
+            harness.reporter.infos()
+        );
+    }
+
+    #[test]
+    fn a_solve_that_lacks_a_parameter_is_given_it() {
+        const PAGE: &str = "<main><article class=\"day-desc\"><h2>--- Day 1 ---</h2>\
+            <p>This space is 11 tiles wide, yours is 101.</p><pre><code>p=0,4\n</code></pre>\
+            <p>the safety factor is <code><em>12</em></code>.</p></article></main>";
+        const EXTRACTED: &str = "{\"samples\": [{\"input\": \"p=0,4\", \"output\": \"12\", \
+            \"params\": [{\"name\": \"width\", \"type\": \"integer\", \"sample\": \"11\", \
+            \"real\": \"101\"}], \"note\": null}]}";
+        const WIDER: &str = "{\"code\": \"fn solve(input: &str, width: usize) -> String { todo!() }\\n\
+            fn main() { solve(\\\"\\\", 101); }\\n\"}";
+        let root = tempfile::tempdir().expect("temp dir");
+        let client = FakeClient::new();
+        client.push_page(PAGE);
+        let llm = FakeLlm::new();
+        llm.push(EXTRACTED).push(WIDER);
+        let (mut harness, project) = scaffolded(root.path(), client, llm);
+        write_main(&project, SOLVE);
+
+        samples(&mut harness, &project, false).expect("first run");
+        samples(&mut harness, &project, false).expect("second run");
+
+        let prompts = prompts(&harness);
+        assert_eq!(prompts.len(), 2, "fitted once");
+        assert!(prompts[1].contains("solve(&input, 101)"), "{}", prompts[1]);
+        assert!(main_rs(&project).contains("width: usize"));
+    }
+
+    #[test]
+    fn a_project_created_anew_is_fitted_again() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let client = FakeClient::new();
+        client.push_page(&unsolved());
+        let llm = FakeLlm::new();
+        llm.push(EXTRACTED_ONE).push(EDITED).push(EDITED);
+        let (mut harness, project) = scaffolded(root.path(), client, llm);
+
+        samples(&mut harness, &project, false).expect("first run");
+        write_main(&project, "fn main() {}\n");
+        samples(&mut harness, &project, false).expect("second run");
+
+        assert_eq!(main_rs(&project), format!("{SOLVE}{DECLARATION}"));
+        assert_eq!(page_requests(&harness), 1);
+    }
+
+    const OWN_SOLVE: &str = "fn solve(grid: &Grid, remove: bool) -> i32 {\n    0\n}\n\
+        fn main() {}\n";
+
+    #[test]
+    fn a_solve_of_the_authors_own_is_renamed_only_if_they_agree() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let client = FakeClient::new();
+        client.push_page(&unsolved());
+        let llm = FakeLlm::new();
+        llm.push(EXTRACTED_ONE).push(EDITED);
+        let (harness, project) = scaffolded(root.path(), client, llm);
+        let mut harness = harness.with_confirm(ScriptedConfirm::approving());
+        write_main(&project, OWN_SOLVE);
+
+        samples(&mut harness, &project, false).expect("samples should succeed");
+
+        assert!(
+            harness.confirm.questions[0].contains("fn solve(grid: &Grid, remove: bool) -> i32"),
+            "{:?}",
+            harness.confirm.questions
+        );
+        let edit = &prompts(&harness)[1];
+        assert!(edit.contains("another function called `solve`"), "{edit}");
+        assert_eq!(main_rs(&project), format!("{SOLVE}{DECLARATION}"));
+    }
+
+    #[test]
+    fn declining_the_rename_changes_nothing_and_asks_nobody_else() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let client = FakeClient::new();
+        client.push_page(&unsolved());
+        let (harness, project) = scaffolded(root.path(), client, FakeLlm::new());
+        let mut harness = harness.with_confirm(ScriptedConfirm::declining());
+        write_main(&project, OWN_SOLVE);
+
+        samples(&mut harness, &project, false).expect("no is an answer, not a failure");
+
+        assert_eq!(main_rs(&project), OWN_SOLVE);
+        assert!(!project.join("src").join("samples.rs").exists());
+        assert_eq!(page_requests(&harness), 0);
+        assert_eq!(prompts(&harness), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_solve_of_the_authors_own_is_an_error_with_nobody_to_ask() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let client = FakeClient::new();
+        client.push_page(&unsolved());
+        let (mut harness, project) = scaffolded(root.path(), client, FakeLlm::new());
+        write_main(&project, OWN_SOLVE);
+
+        let error = samples(&mut harness, &project, false).expect_err("nobody can answer");
+
+        assert!(
+            matches!(error, Error::Samples(SamplesError::OwnSolve { .. })),
+            "{error}"
+        );
+        assert_eq!(main_rs(&project), OWN_SOLVE);
+        assert_eq!(page_requests(&harness), 0);
+    }
+
+    #[test]
+    fn an_edit_the_tests_could_not_call_leaves_the_solution_untouched() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let client = FakeClient::new();
+        client.push_page(&unsolved());
+        let llm = FakeLlm::new();
+        llm.push(EXTRACTED_ONE)
+            .push("{\"code\": \"fn main() {}\\nfn part1(input: &str) -> u32 { 0 }\"}")
             .push(EDITED);
         let (mut harness, project) = scaffolded(root.path(), client, llm);
 
-        samples(&mut harness, &project, false).expect("run");
-
-        let prompts = prompts(&harness);
+        let error = samples(&mut harness, &project, false).expect_err("no `solve`");
         assert!(
-            prompts[2].contains("- part1(input: &str) returning an integer\n")
-                && prompts[2].contains("- part2(input: &str) returning an integer\n"),
-            "{}",
-            prompts[2]
+            error.to_string().contains("fn solve(input: &str)"),
+            "{error}"
         );
+        assert_eq!(main_rs(&project), "fn main() {}\n");
+
+        samples(&mut harness, &project, false).expect("the next run tries again");
+        assert_eq!(main_rs(&project), format!("{SOLVE}{DECLARATION}"));
     }
 
     #[test]
@@ -585,10 +766,7 @@ mod tests {
         let error = samples(&mut harness, &project, false).expect_err("the edit failed");
 
         assert!(error.to_string().contains("offline"), "{error}");
-        assert_eq!(
-            fs::read_to_string(project.join("src").join("main.rs")).expect("main"),
-            "fn main() {}\n"
-        );
+        assert_eq!(main_rs(&project), "fn main() {}\n");
     }
 
     #[test]

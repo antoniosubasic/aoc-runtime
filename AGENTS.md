@@ -149,18 +149,25 @@ of the feature, so do not loosen them to make a model look better: an answer mus
 part's own text (as a value of its own, via `mentions`), an input matching a page block once
 spacing is ignored takes the block's exact text, anything not on the page is `modified`
 (kept or dropped by `samples.modified`), a multi-line answer is a picture and is dropped, and all
-tested samples of one part must share the same parameters because they call one function.
+tested samples of one part must share the same parameters because one that leaves a value out is
+tested with the real one.
 `SampleSet` is what is stored: the samples, the parts already `extracted` (so a part whose
-samples were all dropped is not asked about again), and the `contract` (signatures) `main.rs` was
-last fitted to — the code-edit call happens only when that changes.
+samples were all dropped is not asked about again), and the parameters `main.rs`'s `solve` was last
+`fitted` to. `SampleSet::params` is the union over both parts, because one function answers both; a
+name the parts give different real values becomes two (`steps`, `steps_part2`).
 
 `samples/store.rs` keeps the page (`pages/<slug>.html`), the set (`samples/<slug>.json`) and the
 deduplicated inputs (`samples/<slug>/<n>.txt`, linked as `<day>/samples`), keyed by `Puzzle::slug`
 like the other stores. `samples/rust.rs` generates `src/samples.rs` deterministically — inputs via
 `include_str!("../../samples/<n>.txt")`, answers as `{:?}` literals — and builds the prompt that
-has the LLM fit `src/main.rs` to `part1`/`part2` signatures. The LLM edit is deliberately
-unconstrained (enabling samples means agreeing to it); the only thing the tool adds is the
-`#[cfg(test)] mod samples;` line if the reply forgot it. Only Rust has a generator so far;
+has the LLM move a solution's code into `solve(input: &str, ..) -> String`, whose lines are the
+answer protocol's: a test compares its own part's line only. `App::fit_solution` asks for that edit
+only when `rust::solve_in` finds no fitting `solve` or `fitted` is out of date; otherwise the tool
+just adds the `#[cfg(test)] mod samples;` line. It decides from the file as well as the record,
+because a project can be deleted and created anew. `rust::edited` refuses a reply whose `solve` the
+tests could not call, before anything is written. A `solve` of the author's own (`Solve::Own`) is
+renamed only if they agree, and they are asked before any request is made. Only Rust has a
+generator so far;
 `SamplesError::Unsupported` refuses the rest before any request is made.
 
 `llm/live.rs` speaks the OpenAI-compatible chat-completions API through reqwest's blocking client
@@ -209,8 +216,8 @@ and the README documents these guarantees to users. Treat them as invariants:
   `app/clean.rs` preserves it by construction — do not "tidy" that into removing the state
   directory wholesale. `clean --all` does delete inputs and stored pages, which is the one way the
   download-once and download-twice rules are ever undone; that is why it
-  is the only thing in the tool that asks the user first (`report::Confirm`), and why it refuses
-  outright when there is no terminal to ask on and no `--yes`.
+  asks the user first (`report::Confirm`), and why it refuses outright when there is no terminal to
+  ask on and no `--yes`.
 * The cookie is never printed. `Config`, `Env` and `App` have hand-written `Debug` impls that
   report `has_cookie`/`has_session_cookie`/`has_client` instead of the value; do not derive `Debug`
   on anything that can hold the cookie. The LLM key gets the same treatment (`SamplesConfig`,

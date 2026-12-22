@@ -20,7 +20,7 @@ use aoc_runtime::{
     aoc::live,
     config::SamplesConfig,
     llm::live::LiveLlm,
-    samples::{self, Checked},
+    samples::{self, Checked, SampleSet},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -100,13 +100,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             .as_ref()
             .and_then(|dir| fs::read_to_string(dir.join(format!("{year}-{day}.txt"))).ok());
         let excerpt = real_input.as_deref().map(samples::excerpt);
+        let mut set = SampleSet::default();
 
         for article in &articles {
             let key = format!("{year}/{day}/{}", article.part.number());
             parts_total += 1;
 
-            let checked = match samples::extract(&llm, article.part, &articles, excerpt.as_deref())
-            {
+            let checked = match samples::extract(
+                &llm,
+                article.part,
+                &articles,
+                &set.earlier_params(article.part),
+                excerpt.as_deref(),
+            ) {
                 Ok(candidates) => samples::check(
                     article.part,
                     &articles,
@@ -154,6 +160,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     Checked::Dropped { .. } => None,
                 })
                 .collect();
+            set.replace(article.part, samples.iter().copied().cloned().collect());
             report.insert(
                 key,
                 json!({ "kept": expected, "dropped": dropped, "samples": samples }),
