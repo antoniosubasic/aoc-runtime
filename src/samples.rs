@@ -74,6 +74,19 @@ pub enum SamplesError {
         reason: String,
     },
 
+    /// The solution's `solve` is not one the tests can call, and there was
+    /// nobody to ask whether it may be renamed.
+    #[error(
+        "{path} already has a `solve` of its own, which the tests cannot call: {signature}\n\n\
+         rename it and run `aoc samples` again"
+    )]
+    OwnSolve {
+        /// The solution.
+        path: PathBuf,
+        /// The signature of the `solve` it has.
+        signature: String,
+    },
+
     /// The LLM could not be asked, or did not answer usefully.
     #[error(transparent)]
     Llm(#[from] LlmError),
@@ -128,28 +141,16 @@ pub struct Sample {
     pub ignored: Option<String>,
 }
 
-/// A parameter of a part's function, with the value `main` passes for it.
+/// A parameter `solve` takes beyond the input, with the value `main` passes
+/// for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignatureParam {
+pub struct SolveParam {
     /// The parameter's name.
     pub name: String,
     /// What kind of value it is.
     pub kind: ParamKind,
     /// The real input's value.
     pub real: String,
-}
-
-/// What a part's function takes beyond its input, and what it returns.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Signature {
-    /// The part.
-    #[serde(with = "part_number")]
-    pub part: Part,
-    /// Its parameters, in order.
-    pub params: Vec<SignatureParam>,
-    /// What kind of value its answers are: an integer only when every
-    /// sample's answer is one.
-    pub answer: ParamKind,
 }
 
 /// Everything known about one puzzle's samples.
@@ -162,9 +163,9 @@ pub struct SampleSet {
     /// The samples that were kept.
     #[serde(default)]
     pub samples: Vec<Sample>,
-    /// The signatures the solution was last adapted to.
+    /// The parameters the solution's `solve` was last fitted to.
     #[serde(default)]
-    pub contract: Option<Vec<Signature>>,
+    pub fitted: Vec<SolveParam>,
 }
 
 impl SampleSet {
@@ -178,46 +179,38 @@ impl SampleSet {
             self.extracted.push(part);
             self.extracted.sort();
         }
+
+        self.tell_params_apart();
     }
 
-    /// The signature of every extracted part's function.
-    ///
-    /// A part takes the parameters its tested samples share; [`check`] has
-    /// already made sure they all share the same ones.
+    /// Renames part two's parameters that share a name with one of part one's
+    /// but not its real value: `solve` answers both parts, so it takes both.
+    fn tell_params_apart(&mut self) {
+        let part_one = self.earlier_params(Part::Two);
+
+        for sample in self.samples.iter_mut().filter(|s| s.part == Part::Two) {
+            for param in &mut sample.params {
+                if part_one.iter().any(|other| {
+                    other.name == param.name
+                        && (other.kind != param.kind || other.real != param.real)
+                }) {
+                    param.name.push_str("_part2");
+                }
+            }
+        }
+    }
+
+    /// What `solve` takes beyond the input: every parameter a tested sample
+    /// sets, whichever part it belongs to.
     #[must_use]
-    pub fn signatures(&self) -> Vec<Signature> {
-        self.extracted
-            .iter()
-            .map(|&part| Signature {
-                part,
-                params: self
-                    .samples
-                    .iter()
-                    .find(|sample| sample.part == part && sample.ignored.is_none())
-                    .map(|sample| {
-                        sample
-                            .params
-                            .iter()
-                            .map(|param| SignatureParam {
-                                name: param.name.clone(),
-                                kind: param.kind,
-                                real: param.real.clone(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                answer: if self
-                    .samples
-                    .iter()
-                    .filter(|sample| sample.part == part)
-                    .all(|sample| sample.expected.parse::<i128>().is_ok())
-                {
-                    ParamKind::Integer
-                } else {
-                    ParamKind::String
-                },
-            })
-            .collect()
+    pub fn params(&self) -> Vec<SolveParam> {
+        distinct_params(&self.samples)
+    }
+
+    /// The parameters set by the tested samples of the parts before `part`.
+    #[must_use]
+    pub fn earlier_params(&self, part: Part) -> Vec<SolveParam> {
+        distinct_params(self.samples.iter().filter(|sample| sample.part < part))
     }
 
     /// Every distinct sample input, in the order they first appear. The
@@ -234,13 +227,32 @@ impl SampleSet {
     }
 }
 
+/// The parameters of the tested samples among `samples`, each named once.
+fn distinct_params<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> Vec<SolveParam> {
+    let tested = samples
+        .into_iter()
+        .filter(|sample| sample.ignored.is_none());
+
+    let mut params: Vec<SolveParam> = Vec::new();
+    for param in tested.flat_map(|sample| &sample.params) {
+        if !params.iter().any(|known| known.name == param.name) {
+            params.push(SolveParam {
+                name: param.name.clone(),
+                kind: param.kind,
+                real: param.real.clone(),
+            });
+        }
+    }
+    params
+}
+
 /// A sample as the LLM described it, before [`check`] has looked at it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Candidate {
     /// The sample's input.
     pub input: String,
     /// The answer the LLM read for it.
-    #[serde(deserialize_with = "scalar")]
+    #[serde(rename = "output", deserialize_with = "scalar")]
     pub expected: String,
     /// Values the sample sets differently from the real input.
     #[serde(default)]
@@ -280,42 +292,41 @@ pub enum Checked {
     },
 }
 
-const EXTRACT_SYSTEM: &str = "\
-You read Advent of Code puzzle descriptions and extract their worked examples, \
-so that each one can become an automated test.
+const EXTRACT_SYSTEM: &str = r#"You read Advent of Code puzzle descriptions and extract their worked examples. Each one becomes an automated test that runs a solution on the example's input and compares the answer.
 
-For the part you are asked about, return every example whose final answer to \
-that part's question is stated in the text:
-- \"input\": the example's puzzle input exactly as a solution would receive it: \
-every line, in order, with its spacing, and nothing added. When the text shows \
-the example in a <pre><code> block, copy that block. When it gives the example \
-inline or in prose, write it in the same format as the real puzzle input.
-- \"expected\": what a solver would submit as this part's answer if the \
-example were their whole puzzle input, exactly as the text states it, with \
-numbers in digits. Never the answer for the real input.
-- \"params\": when the example only works with a value that differs from the \
-real puzzle (a smaller grid, fewer steps, another target row), one entry per \
-value: a snake_case \"name\", its \"type\" (\"integer\" or \"string\"), the \
-example's value as \"sample\" and the real puzzle's value as \"real\", both \
-exactly as the text states them. Otherwise an empty list. A parameter is a \
-value the puzzle text gives, never one the puzzle input holds: the solution \
-reads whatever is in the input. When some examples of a part need a parameter, give every example of that part the same \
-parameters, each with the value that example uses, even when it equals the \
-real one.
-- \"note\": one short sentence when something about the example needs saying, \
-such as what its parameters mean; otherwise null.
+Work in this order:
+1. Find the question the part ends with. It asks for one value.
+2. Find every example for which the text states that same value.
+3. Write down each of those examples, in the order the text gives them.
 
-Leave out examples whose answer is drawn as a picture or spelled in letters on \
-a grid, examples without a stated answer, and intermediate states that are not \
-inputs. Leave out results that are not the answer the question asks for: a \
-verdict on one line (nice or naughty, valid or not), a program's memory or a \
-grid after some step when the question asks for something else, or a value of \
-another register or quantity. When the question totals something over the \
-input, an example of a single item whose own value is stated is fine, since \
-the total over one item is that value. An example from part one counts again for part two when part two \
-states its answer for it.
+An example counts when:
+- the text states its final answer to the part's question.
+- it shows a single item with that item's own value, and the question totals that value over all items: the total over one item is its value.
+- it comes from part one, you are asked about part two, and part two states its answer for it.
 
-Reply with JSON only, in the form {\"samples\": [...]}.";
+Leave out:
+- answers drawn as a picture or spelled in letters on a grid.
+- examples without a stated answer, and intermediate states that are not inputs.
+- results the question does not ask for: a verdict on one line (nice or naughty, valid or not), a program's memory or a grid after some step, the value of another register or quantity.
+
+The fields of each example:
+- "input": the example's puzzle input exactly as a solution would receive it: every line, in order, with its spacing, and nothing added. When the text shows it in a <pre><code> block, copy that block. When it gives it inline or in prose, write it in the format of the real puzzle input.
+- "output": what a solver would submit for this part if the example were their whole puzzle input, exactly as the text states it, with numbers in digits. Never the answer for the real input.
+- "params": the values the text sets differently for the example than for the real puzzle, such as a smaller grid, fewer steps or another target row. Usually there are none, and the list is empty. Each has a snake_case "name", a "type" ("integer" or "string"), the example's value as "sample" and the real puzzle's value as "real", both exactly as the text states them. A value the puzzle input itself holds is never a parameter, because the solution reads it from there. When one example of a part needs a parameter, give every example of that part the same parameters, each with the value that example uses, even when it equals the real one.
+- "note": one short sentence when something about the example needs saying, such as what its parameters mean; otherwise null.
+
+Two invented puzzles and the right replies:
+
+"In 7 2 9, the widest gap is 7. In 1 4, it is 3. What is the sum of the widest gaps of all lines?"
+{"samples": [{"input": "7 2 9", "output": "7", "params": [], "note": null}, {"input": "1 4", "output": "3", "params": [], "note": null}]}
+
+"Suppose the tokens start like this: <pre><code>4
+9
+</code></pre> After 1 round, the first token shows 5. After 3 rounds, the tokens add up to 19. What do your tokens add up to after 50 rounds?"
+{"samples": [{"input": "4\n9", "output": "19", "params": [{"name": "rounds", "type": "integer", "sample": "3", "real": "50"}], "note": "The example stops after 3 rounds."}]}
+The 5 is left out because it is one token, not the sum the question asks for.
+
+Reply with JSON only, in the form {"samples": [...]}. When no example counts, reply {"samples": []}."#;
 
 /// How many lines of the real input an excerpt shows.
 const EXCERPT_LINES: usize = 10;
@@ -346,10 +357,19 @@ pub fn excerpt(input: &str) -> String {
 /// The prompt asking for `part`'s samples.
 ///
 /// Every visible article goes along, so part two's examples can refer back to
-/// part one's.
+/// part one's. `known` are the parameters an earlier part's samples already
+/// set, so that one value does not reach `solve` under two names. The task is
+/// repeated at the end because small models lose sight of one that a long
+/// puzzle follows.
 #[must_use]
-pub fn extract_prompt(part: Part, articles: &[Article], excerpt: Option<&str>) -> Prompt {
-    let mut user = format!("Extract the examples for part {}.\n\n", part.number());
+pub fn extract_prompt(
+    part: Part,
+    articles: &[Article],
+    known: &[SolveParam],
+    excerpt: Option<&str>,
+) -> Prompt {
+    let wanted = part.number();
+    let mut user = format!("Extract the examples for part {wanted}.\n\n");
 
     for article in articles {
         let number = article.part.number();
@@ -362,7 +382,26 @@ pub fn extract_prompt(part: Part, articles: &[Article], excerpt: Option<&str>) -
 
     if let Some(excerpt) = excerpt {
         user.push_str(excerpt);
+        user.push('\n');
     }
+
+    if !known.is_empty() {
+        user.push_str("The examples of the part before already set these parameters:\n");
+        for param in known {
+            let _ = writeln!(
+                user,
+                "- \"{}\", {} in the real puzzle",
+                param.name, param.real
+            );
+        }
+        user.push_str("Use the same name where this part's examples set the same thing.\n\n");
+    }
+
+    let _ = writeln!(
+        user,
+        "Now extract the examples for part {wanted}: the ones whose answer to part {wanted}'s \
+         question is stated inside <part{wanted}>."
+    );
 
     Prompt {
         system: EXTRACT_SYSTEM.to_owned(),
@@ -374,7 +413,9 @@ pub fn extract_prompt(part: Part, articles: &[Article], excerpt: Option<&str>) -
 
 fn extract_schema() -> Value {
     // Every property is required and nothing else is allowed, which is what
-    // the strictest structured-output servers accept.
+    // the strictest structured-output servers accept. serde_json sorts the
+    // properties and a model held to the schema fills them in that order, so
+    // the answer is called `output` to come after the `input` it belongs to.
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -385,10 +426,10 @@ fn extract_schema() -> Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["input", "expected", "params", "note"],
+                    "required": ["input", "output", "params", "note"],
                     "properties": {
                         "input": { "type": "string" },
-                        "expected": { "type": "string" },
+                        "output": { "type": "string" },
                         "params": {
                             "type": "array",
                             "items": {
@@ -421,6 +462,7 @@ pub fn extract(
     llm: &dyn Llm,
     part: Part,
     articles: &[Article],
+    known: &[SolveParam],
     excerpt: Option<&str>,
 ) -> Result<Vec<Candidate>, LlmError> {
     #[derive(Deserialize)]
@@ -428,7 +470,7 @@ pub fn extract(
         samples: Vec<Candidate>,
     }
 
-    let reply = llm.complete(&extract_prompt(part, articles, excerpt))?;
+    let reply = llm.complete(&extract_prompt(part, articles, known, excerpt))?;
     let reply: Reply = serde_json::from_str(unfenced(&reply)).map_err(|error| {
         LlmError::Reply(format!("the samples are not the JSON asked for: {error}"))
     })?;
@@ -445,7 +487,8 @@ pub fn extract(
 /// A parameter whose real value comes from `real_input` rather than the page
 /// is dropped: the solution reads that value itself, and `main` would carry
 /// part of the input written out in its code. Every tested sample of a part
-/// has to take the same parameters, since they all call one function.
+/// has to set the same parameters, since one that leaves a value out is
+/// tested with the real one.
 #[must_use]
 pub fn check(
     part: Part,
@@ -640,8 +683,8 @@ fn param(raw: &RawParam) -> Result<Param, String> {
     })
 }
 
-/// Names a parameter cannot have: `input` is what every part's function
-/// already calls its first argument, and the rest are Rust keywords.
+/// Names a parameter cannot have: `input` is what `solve` already calls its
+/// first argument, and the rest are Rust keywords.
 const RESERVED: &[&str] = &[
     "input", "as", "async", "await", "box", "break", "const", "continue", "crate", "dyn", "else",
     "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
@@ -684,7 +727,8 @@ fn is_duplicate(checked: &[Checked], sample: &Sample) -> bool {
 }
 
 /// Drops the tested samples whose parameters differ from the first tested
-/// sample that has any, because every test of a part calls the same function.
+/// sample that has any: one that leaves a parameter out would be tested with
+/// the real value, which is not what the puzzle stated its answer for.
 fn agree_on_params(checked: Vec<Checked>) -> Vec<Checked> {
     let shape = |sample: &Sample| -> Vec<(String, ParamKind, String)> {
         sample
@@ -1280,8 +1324,8 @@ mod tests {
             article(Part::Two, "two", &[]),
         ];
 
-        let with = extract_prompt(Part::Two, &articles, Some("EXCERPT"));
-        let without = extract_prompt(Part::Two, &articles, None);
+        let with = extract_prompt(Part::Two, &articles, &[], Some("EXCERPT"));
+        let without = extract_prompt(Part::Two, &articles, &[], None);
 
         assert!(with.user.starts_with("Extract the examples for part 2."));
         assert!(
@@ -1301,12 +1345,12 @@ mod tests {
     fn a_reply_with_numbers_for_answers_is_still_read() {
         let llm = FakeLlm::new();
         llm.push(
-            "```json\n{\"samples\": [{\"input\": \"3   4\", \"expected\": 11, \
+            "```json\n{\"samples\": [{\"input\": \"3   4\", \"output\": 11, \
              \"params\": [{\"name\": \"w\", \"type\": \"integer\", \"sample\": 7, \"real\": 71}], \
              \"note\": null}]}\n```",
         );
 
-        let candidates = extract(&llm, Part::One, &[], None).expect("a readable reply");
+        let candidates = extract(&llm, Part::One, &[], &[], None).expect("a readable reply");
 
         assert_eq!(candidates[0].expected, "11");
         assert_eq!(candidates[0].params[0].sample, "7");
@@ -1317,7 +1361,7 @@ mod tests {
         let llm = FakeLlm::new();
         llm.push("Here are the samples: 11 and 31");
 
-        let error = extract(&llm, Part::One, &[], None).expect_err("not json");
+        let error = extract(&llm, Part::One, &[], &[], None).expect_err("not json");
 
         assert!(matches!(error, LlmError::Reply(_)), "{error}");
     }
@@ -1337,7 +1381,11 @@ mod tests {
                 ignored: None,
             }],
         );
-        set.contract = Some(set.signatures());
+        set.fitted = vec![SolveParam {
+            name: "width".to_owned(),
+            kind: ParamKind::Integer,
+            real: "101".to_owned(),
+        }];
 
         let json = serde_json::to_string(&set).expect("serialise");
 
@@ -1349,57 +1397,118 @@ mod tests {
     }
 
     #[test]
-    fn a_part_takes_the_parameters_its_tested_samples_share() {
-        let mut set = SampleSet::default();
-        set.replace(
-            Part::One,
-            vec![Sample {
-                part: Part::One,
-                input: "x".to_owned(),
-                expected: "1".to_owned(),
-                params: vec![Param {
-                    name: "width".to_owned(),
-                    kind: ParamKind::Integer,
-                    sample: "11".to_owned(),
-                    real: "101".to_owned(),
-                }],
-                note: None,
-                modified: false,
-                ignored: None,
-            }],
-        );
-        set.replace(Part::Two, Vec::new());
+    fn a_record_kept_when_each_part_had_its_own_function_still_loads() {
+        let set: SampleSet = serde_json::from_str(
+            "{\"extracted\": [1], \"samples\": [], \
+             \"contract\": [{\"part\": 1, \"params\": [], \"answer\": \"integer\"}]}",
+        )
+        .expect("an older record");
 
-        let signatures = set.signatures();
-
-        assert_eq!(signatures.len(), 2);
-        assert_eq!(signatures[0].params[0].real, "101");
-        assert_eq!(signatures[1].params, Vec::new());
+        assert_eq!(set.extracted, [Part::One]);
+        assert_eq!(set.fitted, []);
     }
 
-    #[test]
-    fn a_part_answers_with_text_unless_every_answer_is_an_integer() {
-        let answer = |part, expected: &str| Sample {
+    fn setting(part: Part, name: &str, sample: &str, real: &str) -> Sample {
+        Sample {
             part,
-            input: expected.to_owned(),
-            expected: expected.to_owned(),
-            params: Vec::new(),
+            input: "x".to_owned(),
+            expected: "1".to_owned(),
+            params: vec![Param {
+                name: name.to_owned(),
+                kind: ParamKind::Integer,
+                sample: sample.to_owned(),
+                real: real.to_owned(),
+            }],
             note: None,
             modified: false,
             ignored: None,
-        };
+        }
+    }
+
+    fn names(set: &SampleSet) -> Vec<(String, String)> {
+        set.params()
+            .into_iter()
+            .map(|param| (param.name, param.real))
+            .collect()
+    }
+
+    fn pair(name: &str, real: &str) -> (String, String) {
+        (name.to_owned(), real.to_owned())
+    }
+
+    #[test]
+    fn solve_takes_what_the_samples_of_either_part_set() {
         let mut set = SampleSet::default();
-        set.replace(
-            Part::One,
-            vec![answer(Part::One, "-12"), answer(Part::One, "31")],
-        );
+        set.replace(Part::One, vec![setting(Part::One, "width", "11", "101")]);
         set.replace(
             Part::Two,
-            vec![answer(Part::Two, "31"), answer(Part::Two, "CMZ")],
+            vec![
+                setting(Part::Two, "width", "11", "101"),
+                setting(Part::Two, "steps", "5", "100"),
+            ],
         );
 
-        let answers: Vec<_> = set.signatures().iter().map(|s| s.answer).collect();
+        assert_eq!(names(&set), [pair("width", "101"), pair("steps", "100")]);
+        assert_eq!(set.earlier_params(Part::One), []);
+        assert_eq!(set.earlier_params(Part::Two)[0].name, "width");
+    }
 
-        assert_eq!(answers, [ParamKind::Integer, ParamKind::String]);
+    #[test]
+    fn a_value_that_changes_between_the_parts_is_two_parameters() {
+        let mut set = SampleSet::default();
+        set.replace(Part::One, vec![setting(Part::One, "steps", "6", "64")]);
+        set.replace(
+            Part::Two,
+            vec![setting(Part::Two, "steps", "50", "26501365")],
+        );
+        let wanted = [pair("steps", "64"), pair("steps_part2", "26501365")];
+        assert_eq!(names(&set), wanted);
+
+        set.replace(Part::One, vec![setting(Part::One, "steps", "6", "64")]);
+        assert_eq!(names(&set), wanted, "a refresh does not rename it twice");
+    }
+
+    #[test]
+    fn an_ignored_sample_gives_solve_no_parameters() {
+        let mut ignored = setting(Part::One, "width", "11", "101");
+        ignored.ignored = Some("skipped".to_owned());
+        let mut set = SampleSet::default();
+        set.replace(Part::One, vec![ignored]);
+
+        assert_eq!(set.params(), []);
+    }
+
+    #[test]
+    fn the_prompt_names_the_parameters_the_part_before_already_set() {
+        let mut set = SampleSet::default();
+        set.replace(Part::One, vec![setting(Part::One, "steps", "6", "64")]);
+
+        let prompt = extract_prompt(
+            Part::Two,
+            &[article(Part::Two, "two", &[])],
+            &set.earlier_params(Part::Two),
+            None,
+        );
+
+        assert!(
+            prompt.user.contains("- \"steps\", 64 in the real puzzle\n"),
+            "{}",
+            prompt.user
+        );
+        assert!(
+            prompt.user.ends_with("is stated inside <part2>.\n"),
+            "{}",
+            prompt.user
+        );
+    }
+
+    #[test]
+    fn the_schema_asks_for_the_input_before_its_answer() {
+        let schema = extract_schema().to_string();
+
+        assert!(
+            schema.find("\"input\":{") < schema.find("\"output\":{"),
+            "{schema}"
+        );
     }
 }
