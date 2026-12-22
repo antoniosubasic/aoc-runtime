@@ -17,6 +17,17 @@
 //! Only `template_path` is required. The template is parsed - and therefore
 //! validated - at load time rather than on first use.
 //!
+//! Any of these keys can move to another file that `config.yaml` names under
+//! `imports`:
+//!
+//! ```yaml
+//! imports: [samples.yaml, ~/private/aoc.yaml]
+//! ```
+//!
+//! What `config.yaml` sets itself wins over its imports, and a later import
+//! wins over an earlier one. `samples` is merged key by key and `after` mode by
+//! mode. An imported file cannot import others, so imports cannot loop.
+//!
 //! The cookie may instead live in a [`COOKIE_FILE_NAME`] file in the
 //! configuration directory, holding nothing but the cookie, so the
 //! configuration itself carries no secret and can be committed alongside other
@@ -151,9 +162,18 @@ impl std::fmt::Debug for Config {
 /// A non-fatal problem noticed while loading configuration.
 pub type Warning = String;
 
-#[derive(Debug, Deserialize)]
+/// The settings of one configuration file, or of several merged by
+/// [`RawConfig::or`].
+#[derive(Debug, Default, Deserialize)]
 struct RawConfig {
-    template_path: String,
+    /// The file `template_path` was read from, so a problem with the template
+    /// is reported against the right one.
+    #[serde(skip)]
+    template_file: PathBuf,
+    #[serde(default)]
+    template_path: Option<String>,
+    #[serde(default)]
+    imports: Option<Vec<String>>,
     #[serde(default)]
     cookie: Option<String>,
     #[serde(default)]
@@ -185,14 +205,124 @@ struct RawSamples {
     unknown: BTreeMap<String, IgnoredAny>,
 }
 
+impl RawConfig {
+    /// Parses the contents of the configuration file at `path`, warning about
+    /// the keys in it that mean nothing.
+    fn parse(
+        contents: &str,
+        path: &Path,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<Self, ConfigError> {
+        let raw: Self = serde_saphyr::from_str(contents).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
+
+        let nested = raw
+            .samples
+            .iter()
+            .flat_map(|samples| samples.unknown.keys().map(|key| format!("samples.{key}")));
+        for key in raw.unknown.keys().cloned().chain(nested) {
+            warnings.push(format!(
+                "ignoring unknown key `{key}` in {}",
+                path.display()
+            ));
+        }
+
+        Ok(Self {
+            template_file: path.to_path_buf(),
+            ..raw
+        })
+    }
+
+    /// Reads and merges the files listed under `imports`, which is left empty.
+    fn take_imports(
+        &mut self,
+        env: &Env,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<Self, ConfigError> {
+        let mut merged = Self::default();
+
+        for import in self.imports.take().unwrap_or_default() {
+            // Joining an absolute path replaces the directory.
+            let path = env.config_dir.join(expand_home(&import, &env.home));
+            let contents = fs::read_to_string(&path).map_err(|source| ConfigError::Read {
+                path: path.clone(),
+                source,
+            })?;
+
+            let mut imported = Self::parse(&contents, &path, warnings)?;
+            if imported.imports.take().is_some() {
+                warnings.push(format!(
+                    "ignoring `imports` in {}: only {} can import other files",
+                    path.display(),
+                    env.config_file.display()
+                ));
+            }
+
+            merged = imported.or(merged);
+        }
+
+        Ok(merged)
+    }
+
+    /// Fills in the settings this configuration leaves out from `other`.
+    fn or(self, other: Self) -> Self {
+        let (template_file, template_path) = if self.template_path.is_some() {
+            (self.template_file, self.template_path)
+        } else {
+            (other.template_file, other.template_path)
+        };
+
+        let after = match (self.after, other.after) {
+            (Some(own), Some(mut after)) => {
+                after.extend(own);
+                Some(after)
+            }
+            (own, other) => own.or(other),
+        };
+
+        let samples = match (self.samples, other.samples) {
+            (Some(own), Some(other)) => Some(own.or(other)),
+            (own, other) => own.or(other),
+        };
+
+        Self {
+            template_file,
+            template_path,
+            imports: self.imports,
+            cookie: trimmed(self.cookie).or(other.cookie),
+            editor: trimmed(self.editor).or(other.editor),
+            after,
+            samples,
+            unknown: self.unknown,
+        }
+    }
+}
+
+impl RawSamples {
+    /// Fills in the settings these samples leave out from `other`.
+    fn or(self, other: Self) -> Self {
+        Self {
+            endpoint: trimmed(self.endpoint).or(other.endpoint),
+            model: trimmed(self.model).or(other.model),
+            parameters: self.parameters.or(other.parameters),
+            modified: self.modified.or(other.modified),
+            attach_input: self.attach_input.or(other.attach_input),
+            unknown: self.unknown,
+        }
+    }
+}
+
 impl Config {
-    /// Loads and validates the configuration described by `env`.
+    /// Loads and validates the configuration described by `env`, including the
+    /// files it imports.
     ///
     /// Returns the configuration together with any non-fatal warnings, such as
     /// unrecognised keys - a misspelled `cookies:` would otherwise silently
     /// disable submission.
     ///
-    /// With no cookie in the environment or the file itself, the
+    /// With no cookie in the environment or any of these files, the
     /// [`COOKIE_FILE_NAME`] file in [`Env::config_dir`] is read as one. A cookie
     /// file that exists but cannot be read is a warning rather than an error,
     /// so it cannot stop `aoc path`, `aoc code` or any other command that
@@ -200,11 +330,15 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if the file is missing, unreadable, not valid
-    /// YAML, or contains a relative or otherwise invalid `template_path`.
+    /// Returns [`ConfigError`] if the file or one it imports is missing,
+    /// unreadable or not valid YAML, or if `template_path` is missing, relative
+    /// or otherwise invalid.
     pub fn load(env: &Env) -> Result<(Self, Vec<Warning>), ConfigError> {
         let contents = read_config(&env.config_file)?;
-        let (mut config, mut warnings) = Self::from_yaml(&contents, env)?;
+        let mut warnings = Vec::new();
+        let mut raw = RawConfig::parse(&contents, &env.config_file, &mut warnings)?;
+        let imported = raw.take_imports(env, &mut warnings)?;
+        let mut config = Self::from_raw(raw.or(imported), env)?;
 
         if config.cookie.is_none() {
             config.cookie = read_secret(
@@ -226,62 +360,55 @@ impl Config {
     }
 
     /// Parses configuration from a YAML document, resolving paths and the
-    /// session cookie against `env`. Unlike [`Config::load`], this does not
-    /// fall back to the cookie or LLM key files.
+    /// session cookie against `env`. Unlike [`Config::load`], this reads no
+    /// files: it does not follow `imports`, nor fall back to the cookie or LLM
+    /// key files.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError`] if the document is not valid YAML, or the
-    /// `template_path` is relative or not a valid template.
+    /// `template_path` is missing, relative or not a valid template.
     pub fn from_yaml(contents: &str, env: &Env) -> Result<(Self, Vec<Warning>), ConfigError> {
-        let raw: RawConfig =
-            serde_saphyr::from_str(contents).map_err(|source| ConfigError::Parse {
-                path: env.config_file.clone(),
-                source: Box::new(source),
-            })?;
-
         let mut warnings = Vec::new();
-        let nested = raw
-            .samples
-            .iter()
-            .flat_map(|samples| samples.unknown.keys().map(|key| format!("samples.{key}")));
-        for key in raw.unknown.keys().cloned().chain(nested) {
-            warnings.push(format!(
-                "ignoring unknown key `{key}` in {}",
-                env.config_file.display()
-            ));
-        }
+        let raw = RawConfig::parse(contents, &env.config_file, &mut warnings)?;
 
-        let template_path = expand_home(&raw.template_path, &env.home);
+        Ok((Self::from_raw(raw, env)?, warnings))
+    }
+
+    fn from_raw(raw: RawConfig, env: &Env) -> Result<Self, ConfigError> {
+        let Some(template) = raw.template_path else {
+            return Err(ConfigError::MissingTemplate {
+                path: env.config_file.clone(),
+            });
+        };
+
+        let template_path = expand_home(&template, &env.home);
         // Everything a solution does happens with the project as the working
         // directory, so a relative template would be resolved against the
         // project it just named - and would never match the working directory
         // it is supposed to recover a puzzle from either.
         if !Path::new(&template_path).is_absolute() {
             return Err(ConfigError::RelativeTemplate {
-                path: env.config_file.clone(),
-                template: raw.template_path,
+                path: raw.template_file,
+                template,
             });
         }
 
         let template = Template::parse(&template_path).map_err(|source| ConfigError::Template {
-            path: env.config_file.clone(),
+            path: raw.template_file,
             source,
         })?;
 
         let cookie = trimmed(env.session_cookie.clone().or(raw.cookie));
 
-        Ok((
-            Self {
-                template,
-                cookie,
-                editor: trimmed(raw.editor).unwrap_or_else(|| DEFAULT_EDITOR.to_owned()),
-                config_dir: env.config_dir.clone(),
-                after: raw.after.unwrap_or_default(),
-                samples: samples_config(raw.samples, env),
-            },
-            warnings,
-        ))
+        Ok(Self {
+            template,
+            cookie,
+            editor: trimmed(raw.editor).unwrap_or_else(|| DEFAULT_EDITOR.to_owned()),
+            config_dir: env.config_dir.clone(),
+            after: raw.after.unwrap_or_default(),
+            samples: samples_config(raw.samples, env),
+        })
     }
 }
 
@@ -369,7 +496,7 @@ pub enum ConfigError {
         /// Where the file was expected.
         path: PathBuf,
     },
-    /// The configuration file could not be read.
+    /// The configuration file, or one it imports, could not be read.
     #[error("failed to read config file {path}")]
     Read {
         /// The file that could not be read.
@@ -378,7 +505,8 @@ pub enum ConfigError {
         #[source]
         source: io::Error,
     },
-    /// The configuration file is not valid YAML, or is missing a required key.
+    /// The configuration file, or one it imports, is not valid YAML or gives a
+    /// key a value of the wrong kind.
     #[error("failed to parse config file {path}")]
     Parse {
         /// The offending file.
@@ -387,6 +515,16 @@ pub enum ConfigError {
         /// enough to bloat every `Result` carrying a [`ConfigError`].
         #[source]
         source: Box<serde_saphyr::Error>,
+    },
+    /// Neither the configuration file nor any it imports sets `template_path`.
+    #[error(
+        "`template_path` is not set in {path} or a file it imports\n\n\
+         it says where your solutions live, for example:\n  \
+         template_path: \"~/projects/aoc/{{{{year}}}}/day{{{{pad day}}}}/{{{{language}}}}\""
+    )]
+    MissingTemplate {
+        /// The central configuration file.
+        path: PathBuf,
     },
     /// The `template_path` does not start at the root of the filesystem.
     #[error(
@@ -476,6 +614,20 @@ mod tests {
         cookie_file: Option<&str>,
     ) -> Result<(Config, Vec<Warning>), ConfigError> {
         let (_dir, env) = fixture(yaml, cookie_file);
+
+        Config::load(&env)
+    }
+
+    /// Loads `yaml` from a throwaway directory that also holds `files`, given
+    /// as names and contents.
+    fn load_beside(
+        yaml: &str,
+        files: &[(&str, &str)],
+    ) -> Result<(Config, Vec<Warning>), ConfigError> {
+        let (dir, env) = fixture(yaml, None);
+        for (name, contents) in files {
+            fs::write(dir.path().join(name), contents).expect("write file");
+        }
 
         Config::load(&env)
     }
@@ -801,7 +953,11 @@ mod tests {
     fn a_missing_template_path_is_an_error() {
         let error = load("cookie: abc123").expect_err("template_path is required");
 
-        assert!(matches!(error, ConfigError::Parse { .. }), "got {error:?}");
+        assert!(
+            matches!(error, ConfigError::MissingTemplate { .. }),
+            "got {error:?}"
+        );
+        assert!(error.to_string().contains("config.yaml"), "{error}");
     }
 
     #[test]
@@ -832,5 +988,256 @@ mod tests {
             "got {error:?}"
         );
         assert!(error.to_string().contains("template_path"), "{error}");
+    }
+
+    #[test]
+    fn imports_supply_what_the_config_leaves_out() {
+        let (config, warnings) = load_beside(
+            "imports: [paths.yaml, private.yaml]\n",
+            &[
+                (
+                    "paths.yaml",
+                    &document("/aoc/{{year}}/day{{day}}", "editor: nvim\n"),
+                ),
+                (
+                    "private.yaml",
+                    "cookie: imported\nafter:\n  init: [open]\nsamples:\n  model: small\n",
+                ),
+            ],
+        )
+        .expect("config should load");
+
+        assert_eq!(project_path(&config), rooted("/aoc/2024/day7"));
+        assert_eq!(config.editor, "nvim");
+        assert_eq!(config.cookie.as_deref(), Some("imported"));
+        assert_eq!(
+            config.after,
+            BTreeMap::from([(Mode::Init, vec![Mode::Open])])
+        );
+        assert_eq!(config.samples.model.as_deref(), Some("small"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_config_wins_over_its_imports_and_a_later_import_over_an_earlier_one() {
+        let first = document("/first/{{year}}/{{day}}", "editor: first\ncookie: first\n");
+        let second = "editor: second\ncookie: second\n";
+        let files = [("first.yaml", first.as_str()), ("second.yaml", second)];
+
+        let (config, _) = load_beside(
+            &document(
+                "/own/{{year}}/{{day}}",
+                "imports: [first.yaml, second.yaml]\neditor: own\n",
+            ),
+            &files,
+        )
+        .expect("config should load");
+
+        assert_eq!(project_path(&config), rooted("/own/2024/7"));
+        assert_eq!(config.editor, "own");
+        assert_eq!(config.cookie.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn samples_are_merged_key_by_key_across_files() {
+        let (config, _) = load_beside(
+            &document(
+                "/aoc/{{year}}/day{{day}}",
+                "imports: [first.yaml, second.yaml]\nsamples:\n  model: own\n",
+            ),
+            &[
+                (
+                    "first.yaml",
+                    "samples:\n  endpoint: \"http://first/v1\"\n  parameters: skip\n",
+                ),
+                (
+                    "second.yaml",
+                    "samples:\n  endpoint: \"http://second/v1\"\n  model: second\n  \
+                     modified: drop\n  attach_input: false\n",
+                ),
+            ],
+        )
+        .expect("config should load");
+
+        assert_eq!(
+            config.samples,
+            SamplesConfig {
+                endpoint: Some("http://second/v1".to_owned()),
+                model: Some("own".to_owned()),
+                key: None,
+                parameters: Parameters::Skip,
+                modified: Modified::Drop,
+                attach_input: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_mode_listed_under_after_in_two_files_keeps_only_the_winning_list() {
+        let (config, _) = load_beside(
+            &document(
+                "/aoc/{{year}}/day{{day}}",
+                "imports: [after.yaml]\nafter:\n  init: [code]\n",
+            ),
+            &[(
+                "after.yaml",
+                "after:\n  init: [open, samples]\n  run: [samples]\n",
+            )],
+        )
+        .expect("config should load");
+
+        assert_eq!(
+            config.after,
+            BTreeMap::from([
+                (Mode::Init, vec![Mode::Code]),
+                (Mode::Run, vec![Mode::Samples]),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_import_is_relative_to_the_config_directory_unless_it_says_otherwise() {
+        let elsewhere = tempfile::tempdir().expect("temp dir");
+        fs::write(elsewhere.path().join("away.yaml"), "editor: away\n").expect("write import");
+        let absolute = elsewhere.path().join("away.yaml");
+        let absolute = absolute.to_string_lossy();
+
+        for (import, editor) in [
+            ("nested/near.yaml", "near"),
+            ("~/away.yaml", "away"),
+            (&*absolute, "away"),
+        ] {
+            let (dir, mut env) = fixture(
+                &document(
+                    "/aoc/{{year}}/day{{day}}",
+                    &format!("imports: [{import:?}]\n"),
+                ),
+                None,
+            );
+            fs::create_dir(dir.path().join("nested")).expect("create directory");
+            fs::write(
+                dir.path().join("nested").join("near.yaml"),
+                "editor: near\n",
+            )
+            .expect("write import");
+            env.home = elsewhere.path().to_path_buf();
+
+            let (config, _) = Config::load(&env).expect("config should load");
+
+            assert_eq!(config.editor, editor, "{import}");
+        }
+    }
+
+    #[test]
+    fn an_import_that_cannot_be_used_is_an_error_naming_it() {
+        let yaml = document("/aoc/{{year}}/day{{day}}", "imports: [extra.yaml]\n");
+
+        let missing = load_beside(&yaml, &[]).expect_err("there is no such file");
+        let malformed = load_beside(&yaml, &[("extra.yaml", "editor: [unclosed")])
+            .expect_err("yaml is malformed");
+
+        assert!(matches!(missing, ConfigError::Read { .. }), "{missing:?}");
+        assert!(missing.to_string().contains("extra.yaml"), "{missing}");
+        assert!(
+            matches!(malformed, ConfigError::Parse { .. }),
+            "{malformed:?}"
+        );
+        assert!(malformed.to_string().contains("extra.yaml"), "{malformed}");
+    }
+
+    #[test]
+    fn a_template_problem_is_reported_against_the_file_that_sets_it() {
+        let relative = "template_path: \"aoc/{{year}}/{{day}}\"\n".to_owned();
+
+        for template in [relative, document("/aoc/{{year}}", "")] {
+            let error = load_beside("imports: [paths.yaml]\n", &[("paths.yaml", &template)])
+                .expect_err("the template is unusable");
+
+            assert!(error.to_string().contains("paths.yaml"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_in_an_import_is_reported_against_that_file() {
+        let (_, warnings) = load_beside(
+            &document("/aoc/{{year}}/day{{day}}", "imports: [extra.yaml]\n"),
+            &[("extra.yaml", "cookies: oops\nsamples:\n  modle: small\n")],
+        )
+        .expect("config should load");
+
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("`cookies`"), "{warnings:?}");
+        assert!(warnings[1].contains("`samples.modle`"), "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("extra.yaml")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn an_imported_file_cannot_import_others() {
+        // The second file does not exist, so following it would be an error.
+        let (config, warnings) = load_beside(
+            &document("/aoc/{{year}}/day{{day}}", "imports: [extra.yaml]\n"),
+            &[("extra.yaml", "imports: [nowhere.yaml]\neditor: nvim\n")],
+        )
+        .expect("config should load");
+
+        assert_eq!(config.editor, "nvim");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`imports`"), "{warnings:?}");
+        assert!(warnings[0].contains("extra.yaml"), "{warnings:?}");
+    }
+
+    #[test]
+    fn an_empty_import_or_list_of_imports_changes_nothing() {
+        for (rest, contents) in [
+            ("imports:\n", ""),
+            ("imports: []\n", ""),
+            ("imports: [extra.yaml]\n", ""),
+            ("imports: [extra.yaml]\n", "# nothing yet\n"),
+        ] {
+            let (config, warnings) = load_beside(
+                &document("/aoc/{{year}}/day{{day}}", rest),
+                &[("extra.yaml", contents)],
+            )
+            .expect("config should load");
+
+            assert_eq!(project_path(&config), rooted("/aoc/2024/day7"));
+            assert_eq!(config.editor, DEFAULT_EDITOR);
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn an_imported_cookie_ranks_between_the_environment_and_the_cookie_file() {
+        // A blank cookie is an absent one, so it does not hide the import's.
+        let (dir, mut env) = fixture(
+            &document(
+                "/aoc/{{year}}/day{{day}}",
+                "imports: [private.yaml]\ncookie: \"\"\n",
+            ),
+            Some("from-file"),
+        );
+        fs::write(dir.path().join("private.yaml"), "cookie: from-import\n").expect("write import");
+
+        let (imported, _) = Config::load(&env).expect("config should load");
+        env.session_cookie = Some("from-env".to_owned());
+        let (from_env, _) = Config::load(&env).expect("config should load");
+
+        assert_eq!(imported.cookie.as_deref(), Some("from-import"));
+        assert_eq!(from_env.cookie.as_deref(), Some("from-env"));
+    }
+
+    #[test]
+    fn parsing_a_document_reads_none_of_its_imports() {
+        let (config, warnings) = load(&document(
+            "/aoc/{{year}}/day{{day}}",
+            "imports: [nowhere.yaml]\n",
+        ))
+        .expect("nothing is read");
+
+        assert_eq!(project_path(&config), rooted("/aoc/2024/day7"));
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

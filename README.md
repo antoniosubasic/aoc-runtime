@@ -52,6 +52,9 @@ after:
 samples:
   endpoint: "http://localhost:11434/v1"
   model: "qwen2.5-coder:14b"
+
+# optional: further files to read settings from
+# imports: [private.yaml]
 ```
 
 | Key | Required | Default | Meaning |
@@ -61,6 +64,7 @@ samples:
 | `editor` | no | `code` | Command run by `aoc code`. |
 | `after` | no | none | Modes to run once another has succeeded — see [Running modes after another](#running-modes-after-another). |
 | `samples` | no | off | Settings for `aoc samples` — see [Sample tests](#sample-tests). |
+| `imports` | no | none | Further files to read settings from — see [Splitting the config](#splitting-the-config). |
 
 To find your session cookie, open adventofcode.com while logged in, and copy
 the value of the `session` cookie from your browser's developer tools. It is a
@@ -73,6 +77,34 @@ instead. It is read only when neither `AOC_SESSION` nor `cookie` supplies one,
 and its contents are taken raw, with surrounding whitespace trimmed. A `COOKIE`
 file that exists but cannot be read is a warning rather than an error, so it
 never stops a command that needs no cookie.
+
+### Splitting the config
+
+`config.yaml` can hand any of its keys to other files by listing them under
+`imports`:
+
+```yaml
+# config.yaml
+template_path: "~/projects/aoc/{{year}}/day{{pad day}}/{{language}}"
+imports: [samples.yaml, ~/private/aoc.yaml]
+```
+
+```yaml
+# samples.yaml
+samples:
+  endpoint: "http://localhost:11434/v1"
+  model: "qwen2.5-coder:14b"
+```
+
+* A relative path starts at the [configuration directory](#environment), and a
+  leading `~/` is expanded.
+* What `config.yaml` sets itself wins over its imports, and a later import wins
+  over an earlier one.
+* `samples` is merged key by key, and `after` mode by mode: if two files list
+  the same mode, only the winning file's list runs.
+* An import that is missing or is not valid YAML is an error.
+* Only `config.yaml` can import. `imports` in an imported file is ignored with
+  a warning.
 
 ### Template placeholders
 

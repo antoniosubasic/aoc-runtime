@@ -89,6 +89,16 @@ in an optional group, so standing partway along the path still recovers what pre
 is best-effort — only explicit CLI arguments produce hard errors; a detected value that is out of
 range is silently dropped in favour of the default.
 
+### Config files
+
+`config.yaml` can list further files under `imports`. `Config::load` parses each one on its own, so an
+unknown key is reported against the file it is in, then merges them with `RawConfig::or` and validates
+the result once. Precedence is `config.yaml` → last import → first import; `samples` merges key by
+key and `after` mode by mode, a mode's list being replaced rather than joined. `RawConfig::template_file`
+remembers which file the template came from for the same reason. Imports are one level deep, so they
+cannot loop, and one that cannot be read is an error: skipping it could silently drop the cookie.
+`Config::from_yaml` reads no files and so follows no imports.
+
 ### Validated coordinates
 
 `puzzle.rs` uses newtypes with private fields and fallible constructors, so an out-of-range value
