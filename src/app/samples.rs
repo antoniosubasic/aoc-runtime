@@ -172,6 +172,11 @@ impl App<'_> {
             .complete(&rust::edit_prompt(&current, &params))
             .map_err(SamplesError::from)?;
         let code = rust::edited(&reply, &params).map_err(SamplesError::from)?;
+        // A model can take minutes, and the author may have saved something in
+        // the meantime that the rewritten code knows nothing about.
+        if read_solution(&main)? != current {
+            return Err(SamplesError::Edited { path: main }.into());
+        }
         fs::write(&main, code).io_context("write adapted solution", &main)?;
 
         set.fitted = params;
@@ -277,7 +282,7 @@ mod tests {
         app::{SAMPLES_DIR_NAME, testing::Harness},
         error::Error,
         language::Language,
-        llm::fake::FakeLlm,
+        llm::{Llm, LlmError, Prompt, fake::FakeLlm},
         puzzle::{Day, Part, Puzzle, Year},
         report::scripted::ScriptedConfirm,
         resolve::Plan,
@@ -760,13 +765,70 @@ mod tests {
         client.push_page(&unsolved());
         let llm = FakeLlm::new();
         llm.push(EXTRACTED_ONE)
-            .push_error(crate::llm::LlmError::Transport("offline".to_owned()));
+            .push_error(LlmError::Transport("offline".to_owned()));
         let (mut harness, project) = scaffolded(root.path(), client, llm);
 
         let error = samples(&mut harness, &project, false).expect_err("the edit failed");
 
         assert!(error.to_string().contains("offline"), "{error}");
         assert_eq!(main_rs(&project), "fn main() {}\n");
+    }
+
+    /// An LLM slow enough for the author to save the solution before every
+    /// reply.
+    struct SlowLlm {
+        replies: FakeLlm,
+        main: PathBuf,
+    }
+
+    impl Llm for SlowLlm {
+        fn complete(&self, prompt: &Prompt) -> Result<String, LlmError> {
+            let code = fs::read_to_string(&self.main).expect("main");
+            fs::write(&self.main, code + "// typed meanwhile\n").expect("save main");
+            self.replies.complete(prompt)
+        }
+    }
+
+    #[test]
+    fn an_edit_saved_while_the_llm_is_working_is_kept() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let client = FakeClient::new();
+        client.push_page(&unsolved());
+        let (mut harness, project) = scaffolded(root.path(), client, FakeLlm::new());
+        let llm = SlowLlm {
+            replies: FakeLlm::new(),
+            main: project.join("src").join("main.rs"),
+        };
+        llm.replies.push(EXTRACTED_ONE).push(EDITED);
+
+        let mut app = harness.app();
+        app.llm = Some(&llm);
+        let error = app
+            .execute(Plan::Samples {
+                puzzle: puzzle(),
+                language: Language::Rust,
+                project: project.clone(),
+                refresh: false,
+            })
+            .expect_err("the reply is out of date");
+
+        assert!(
+            matches!(error, Error::Samples(SamplesError::Edited { .. })),
+            "{error}"
+        );
+        assert_eq!(
+            main_rs(&project),
+            "fn main() {}\n// typed meanwhile\n// typed meanwhile\n"
+        );
+
+        // The samples themselves were kept, so a rerun only has to adapt the
+        // solution.
+        harness.llm.as_ref().expect("an llm").push(EDITED);
+        samples(&mut harness, &project, false).expect("the rerun should succeed");
+
+        assert_eq!(main_rs(&project), format!("{SOLVE}{DECLARATION}"));
+        assert_eq!(page_requests(&harness), 1);
+        assert_eq!(prompts(&harness).len(), 1);
     }
 
     #[test]

@@ -251,7 +251,9 @@ Turning the feature on means agreeing to that edit. The model is told to change
 nothing but what `solve` needs, and a reply without a `solve` the tests can call
 is refused, leaving the file as it was. If `src/main.rs` has a `solve` of your
 own with another signature, `aoc samples` shows it and asks before it lets the
-model rename it; with no terminal to ask on it stops instead.
+model rename it; with no terminal to ask on it stops instead. If you save
+`src/main.rs` while the model is rewriting it, your version is kept and `aoc
+samples` asks to be run again.
 
 Every test runs all of `solve`, so an example meant for part two must not make
 part one's code panic.
