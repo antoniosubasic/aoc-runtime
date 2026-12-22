@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 From the next release onwards this file is maintained automatically by
 [release-plz](https://release-plz.dev) from the commit history.
 
+## [0.13.0](https://github.com/antoniosubasic/aoc-runtime/compare/v0.12.0...v0.13.0) - 2026-12-22
+
+### Added
+
+- [**breaking**] run further modes once one has succeeded
+
+### Fixed
+
+- keep edits saved while the LLM rewrites a solution
+- do not wait for the browser to close after `aoc open`
+
 ## [0.12.0](https://github.com/antoniosubasic/aoc-runtime/compare/v0.11.0...v0.12.0) - 2026-12-22
 
 ### Added
