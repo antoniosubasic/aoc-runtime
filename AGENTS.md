@@ -208,7 +208,7 @@ and the README documents these guarantees to users. Treat them as invariants:
   place the tool hands puzzle data to a third party. It reads from `InputStore` only; it must never
   trigger a download, and the session cookie never goes to that endpoint.
 * With no session cookie there is no client at all — a run provably cannot make a request.
-* `aoc open` hands the puzzle URL to the OS link handler (`open::that`) and makes no request of
+* `aoc open` hands the puzzle URL to the OS link handler (`open::that_detached`) and makes no request of
   its own, so it needs no throttle and does not widen the rule above. Keep it that way: it is the
   user's browser visiting the site, not the tool.
 * `aoc clean` never removes `throttle::LAST_REQUEST_FILE`. The stamp sits at the root of the state

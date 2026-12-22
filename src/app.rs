@@ -183,9 +183,11 @@ impl App<'_> {
 /// Hands a URL to whatever the system has registered for links.
 ///
 /// This is the user's own browser visiting the site, not a request the tool
-/// makes, so it needs no throttling and reports nothing on success.
+/// makes, so it needs no throttling and reports nothing on success. Detached,
+/// because some launchers only return once the browser is closed, which would
+/// hold up every mode after this one.
 fn open_in_browser(url: &str) -> Result<(), Error> {
-    open::that(url).map_err(|source| Error::Browser {
+    open::that_detached(url).map_err(|source| Error::Browser {
         url: url.to_owned(),
         source,
     })
