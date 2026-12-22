@@ -427,6 +427,32 @@ fn diagnostics_stay_off_stdout() {
 }
 
 #[test]
+fn a_config_split_into_several_files_loads_as_one() {
+    let fixture = Fixture::new();
+    fixture.write_config("imports: [paths.yaml]\n");
+    fs::write(
+        fixture.config_dir().join("paths.yaml"),
+        format!(
+            "template_path: {}\nnonsense: 1\n",
+            yaml_string(fixture.template())
+        ),
+    )
+    .expect("write import");
+
+    fixture
+        .command()
+        .args(["path", "-y", "2024", "-d", "5", "-l", "rust"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "{}\n",
+            fixture.project("2024/day05/rust").display()
+        ))
+        .stderr(predicate::str::contains("unknown key `nonsense`"))
+        .stderr(predicate::str::contains("paths.yaml"));
+}
+
+#[test]
 fn an_explicit_config_file_overrides_the_default_location() {
     let fixture = Fixture::new();
     let elsewhere = fixture.root().join("elsewhere");
