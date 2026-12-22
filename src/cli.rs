@@ -11,6 +11,7 @@ use crate::{
 };
 use clap::{Parser, ValueEnum};
 use jiff::civil::Date;
+use serde::Deserialize;
 use std::{fmt, path::PathBuf};
 
 /// Automate the Advent of Code loop: scaffold, run and submit solutions.
@@ -64,7 +65,8 @@ pub struct Cli {
 }
 
 /// What `aoc` should do with the selected puzzle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// Build the solution, run it, and submit the answers it prints.
     Run,

@@ -44,6 +44,10 @@ cookie: "53616c7465645f5f..."
 # optional: what `aoc code` launches (default: code)
 editor: "code"
 
+# optional: modes to run once another one has succeeded
+after:
+  init: [open, code]
+
 # optional: an LLM that turns the puzzle's examples into tests
 samples:
   endpoint: "http://localhost:11434/v1"
@@ -55,6 +59,7 @@ samples:
 | `template_path` | yes | | Path template for a solution directory. A leading `~` is expanded; the result must be absolute. |
 | `cookie` | no | none | Session cookie, or a `COOKIE` file beside this one. Without it, `aoc` never contacts adventofcode.com. |
 | `editor` | no | `code` | Command run by `aoc code`. |
+| `after` | no | none | Modes to run once another has succeeded — see [Running modes after another](#running-modes-after-another). |
 | `samples` | no | off | Settings for `aoc samples` — see [Sample tests](#sample-tests). |
 
 To find your session cookie, open adventofcode.com while logged in, and copy
@@ -153,6 +158,32 @@ They share the same year, day and language, and nothing is carried from one to
 the next. If one fails the ones after it do not run, and a mode missing its
 language is caught before any of them starts.
 
+### Running modes after another
+
+If you always follow one mode with the same others, list them under `after` in
+`config.yaml`:
+
+```yaml
+after:
+  init: [open, code, samples]
+```
+
+`aoc init` then scaffolds the project, opens the puzzle in your browser, opens
+your editor and extracts the [sample tests](#sample-tests). Any mode can have a
+list, and any mode can be in one.
+
+* A list runs in the order given, once its mode has succeeded. `run` succeeds
+  when your solution ran, whatever the site said about its answers.
+* `open` and `code` do not wait for the browser or the editor, so put `samples`
+  after them and you can start reading while the model is still working.
+* A listed mode that fails is a warning: the rest of the list still runs, and so
+  does whatever else you asked for.
+* A listed mode you also typed runs only where you typed it, so `aoc init code`
+  opens one editor.
+* Listed modes do not bring along lists of their own.
+* `--no-submit` covers a listed `run` too. A listed mode that needs a language
+  needs it even if the mode you typed does not.
+
 ### Cleaning up
 
 `aoc clean` empties the state directory. On its own it removes build output,
@@ -191,7 +222,6 @@ before writing anything.
 samples:
   endpoint: "http://localhost:11434/v1"   # any OpenAI-compatible API
   model: "qwen2.5-coder:14b"
-  on_init: false        # also run `aoc samples` at the end of `aoc init`
   parameters: auto      # auto | skip
   modified: keep        # keep | drop
   attach_input: true    # send the opening lines of your input along
@@ -201,7 +231,6 @@ samples:
 | --- | --- | --- |
 | `endpoint` | none | Base URL of an OpenAI-compatible API: Ollama, LM Studio, llama.cpp, vLLM, OpenRouter or OpenAI itself. Without it and `model`, `aoc samples` refuses and nothing is written. |
 | `model` | none | The model the endpoint should use. |
-| `on_init` | `false` | Run `aoc samples` after `aoc init`. A failure there is a warning; the project is scaffolded either way. |
 | `parameters` | `auto` | What to do with an example that needs a value the real input does not, like 2024 day 14's 11×7 grid. `auto` passes it as an argument — the example's value in the test, the real one from `main`. `skip` writes the test as `#[ignore]`d with a note, and leaves it to you. |
 | `modified` | `keep` | What to do with an example the LLM had to rewrite, so it does not appear in the puzzle as it is — such as one given in prose and rebuilt in the input's format. `keep` writes it with a comment saying so; `drop` leaves it out. |
 | `attach_input` | `true` | Send the first ten lines of your real input (each cut to 200 characters) and its line count, so the model can see what an input looks like. |
@@ -254,6 +283,9 @@ own with another signature, `aoc samples` shows it and asks before it lets the
 model rename it; with no terminal to ask on it stops instead. If you save
 `src/main.rs` while the model is rewriting it, your version is kept and `aoc
 samples` asks to be run again.
+
+To extract samples for every new project, list `samples` [after
+`init`](#running-modes-after-another).
 
 Every test runs all of `solve`, so an example meant for part two must not make
 part one's code panic.

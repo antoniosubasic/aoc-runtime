@@ -267,6 +267,33 @@ fn several_modes_run_in_sequence() {
 }
 
 #[test]
+fn modes_listed_after_init_run_once_it_has_succeeded() {
+    let fixture = Fixture::new();
+    let project = fixture.project("2024/day05/python");
+    fixture.write_config(&format!(
+        "template_path: {}\nafter:\n  init: [samples, path]\n",
+        yaml_string(fixture.template())
+    ));
+    let args = ["init", "-y", "2024", "-d", "5", "-l", "python"];
+
+    // There are no sample tests for python, which must not cost the path.
+    fixture
+        .command()
+        .args(args)
+        .assert()
+        .success()
+        .stdout(format!("{}\n", project.display()))
+        .stderr(predicate::str::contains(
+            "`samples`, listed under `after.init`, failed",
+        ));
+
+    assert!(project.join("main.py").is_file());
+
+    // The project is there now, so `init` fails and its list is not run.
+    fixture.command().args(args).assert().failure().stdout("");
+}
+
+#[test]
 fn a_failing_mode_stops_the_ones_after_it() {
     let fixture = Fixture::new();
 
